@@ -11,6 +11,7 @@ import {
   Input,
   InputNumber,
   Modal,
+  Segmented,
   Space,
   Table,
   Tabs,
@@ -34,6 +35,7 @@ import { toast } from '../utils/feedback';
 import { formatNumber } from '../utils/format';
 import { languageLabel, languageOptions } from '../utils/region';
 import { groupIntelApi } from '../api/endpoints';
+import GroupCollectPanel from './GroupCollectPanel';
 import { useAsyncData } from '../hooks/useAsyncData';
 import { buildActiveFilters, useTableQuery } from '../hooks/useTableQuery';
 import { notifySuccess } from '../utils/feedback';
@@ -66,6 +68,7 @@ interface ProfileFilters extends Record<string, unknown> {
 export default function GroupIntel() {
   const { t } = useTranslation(['groupIntel', 'common']);
   const navigate = useNavigate();
+  const [view, setView] = useState<'profiles' | 'collect'>('profiles');
 
   const kindLabel = (value: string) => t(`groupIntel:kind.${value}`, { defaultValue: value });
   const discoverySourceLabel = (value: string) =>
@@ -311,19 +314,32 @@ export default function GroupIntel() {
       title={t('groupIntel:title')}
       description={t('groupIntel:description')}
       actions={
-        <Space>
-          <Button icon={<ReloadOutlined />} onClick={() => void profiles.reload()}>
-            {t('common:refresh')}
-          </Button>
-          <Button icon={<SearchOutlined />} onClick={() => setFindOpen(true)}>
-            {t('groupIntel:actions.keywordSearch')}
-          </Button>
-          <Button type="primary" ghost icon={<AimOutlined />} onClick={() => setPreciseOpen(true)}>
-            {t('groupIntel:actions.preciseSearch')}
-          </Button>
-        </Space>
+        view === 'profiles' ? (
+          <Space>
+            <Button icon={<ReloadOutlined />} onClick={() => void profiles.reload()}>
+              {t('common:refresh')}
+            </Button>
+            <Button icon={<SearchOutlined />} onClick={() => setFindOpen(true)}>
+              {t('groupIntel:actions.keywordSearch')}
+            </Button>
+            <Button type="primary" ghost icon={<AimOutlined />} onClick={() => setPreciseOpen(true)}>
+              {t('groupIntel:actions.preciseSearch')}
+            </Button>
+          </Space>
+        ) : undefined
       }
     >
+      <Segmented
+        value={view}
+        onChange={(next) => setView(next as 'profiles' | 'collect')}
+        options={[
+          { label: t('groupIntel:collect.viewProfiles'), value: 'profiles' },
+          { label: t('groupIntel:collect.viewCollect'), value: 'collect' },
+        ]}
+        style={{ marginBottom: 'var(--tg-space-md)' }}
+      />
+      {view === 'profiles' ? (
+        <>
       <FilterBar
         collapsible
         onReset={() => {
@@ -437,7 +453,10 @@ export default function GroupIntel() {
           ),
         }}
       />
-
+        </>
+      ) : (
+        <GroupCollectPanel />
+      )}
 
       <Modal
         open={findOpen}
