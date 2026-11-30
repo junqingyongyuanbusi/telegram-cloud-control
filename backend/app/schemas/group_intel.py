@@ -333,7 +333,7 @@ class PreciseSearchRequest(BulkScopeRequest):
         default=True,
         description="是否对未分配到 GetFullChannel 配额或缺少简介的公开群补抓 t.me 公开页（零账号配额消耗）",
     )
-    tme_limit: int = Field(default=30, ge=0, le=100, description="最多补抓多少个 t.me 公开页")
+    tme_limit: int = Field(default=60, ge=0, le=200, description="最多补抓多少个 t.me 公开页")
     expand_scope_preset: bool = Field(
         default=False,
         description="一键扩大搜索范围（开启公开频道帖子搜索、外部网页检索与共同群扩展）",
@@ -362,7 +362,7 @@ class PreciseSearchRequest(BulkScopeRequest):
         default=True,
         description="是否抽样最近 20 条公开消息核验近期真人活跃度（只读）",
     )
-    activity_check_limit: int = Field(default=25, ge=0, le=60, description="最多对多少个高潜力群抽样近期消息活跃度")
+    activity_check_limit: int = Field(default=40, ge=0, le=100, description="最多对多少个高潜力群抽样近期消息活跃度")
     ai_expand: bool = Field(
         default=False,
         description="可选：用已配置的 AI 模型生成多语言扩展查询词（未配置时自动降级为规则扩展）",

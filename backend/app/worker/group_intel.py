@@ -69,7 +69,6 @@ from app.services.group_intel import (
     upsert_profile,
 )
 from app.services.group_search import SearchQuery, build_short_queries, clean_keyword, expand_queries
-from app.services.local_group_search import search_local_profiles
 from app.worker.entities import resolve_chat_entity, resolve_entity
 from app.worker.campaign_tasks import _invite_hash_of, _username_from_target
 from app.worker.humanize import sleep_human
@@ -1311,16 +1310,19 @@ class GroupIntelMixin:
         flood_hit: Optional[int],
         budget_hit: bool,
         rng: Any,
+        known_chat_ids: Optional[set[int]] = None,
     ) -> Optional[int]:
         """对 ids 里还没验过的群抽样近期消息，返回最新的 flood_hit。
 
         「近 3 个月有没有消息」是简单模式的唯一判定依据，必须优先于任何 GetFullChannel
         批量（后者最容易吃 FloodWait）。已经验过的群跳过，便于在图扩散前后各调一次。
+        已知群排在新群之后，避免库里已有的高分群把验活名额占满。
         """
 
         if not ids or limit <= 0 or flood_hit or budget_hit:
             return flood_hit
-        pre_ranked: list[tuple[int, int]] = []
+        known = known_chat_ids or set()
+        pre_ranked: list[tuple[int, int, int]] = []
         for cid in ids:
             entry = candidates.get(cid)
             if entry is None or entry.get("activity") is not None:
@@ -1349,16 +1351,17 @@ class GroupIntelMixin:
                 joined=entry["joined"],
             ).score
             if simple_screen or s_pre >= 35 or entry["message_hits"] > 0:
-                pre_ranked.append((cid, s_pre))
+                pre_ranked.append((0 if cid in known else 1, cid, s_pre))
         pre_ranked.sort(
-            key=lambda pair: (pair[1], self._chat_members_of(candidates[pair[0]]["chat"]) or 0),
+            key=lambda item: (item[0], item[2], self._chat_members_of(candidates[item[1]]["chat"]) or 0),
             reverse=True,
         )
         now_utc = _now()
-        for idx, (cid, _) in enumerate(pre_ranked[:limit]):
+        for idx, (_, cid, _) in enumerate(pre_ranked[:limit]):
             if flood_hit or budget_hit:
                 break
             entry = candidates[cid]
+            before_rpc = metrics["rpc_used"]
             act, samples, wait = await self._sample_group_activity(
                 client,
                 entry["chat"],
@@ -1375,6 +1378,9 @@ class GroupIntelMixin:
                 entry["activity"] = act
                 entry["samples"] = samples
                 metrics["activity_checked"] += 1
+            elif wait is None and metrics["rpc_used"] == before_rpc:
+                # take_rpc() 拒绝（预算耗尽或限流），立刻跳出避免对剩余候选空转休眠。
+                break
             if flood_hit:
                 break
             if idx < min(len(pre_ranked), limit) - 1:
@@ -1547,7 +1553,7 @@ class GroupIntelMixin:
         scan_joined_groups = bool(payload.get("scan_joined_groups", True))
         joined_group_limit = payload_int("joined_group_limit", 15, 0, 100)
         enrich_tme = bool(payload.get("enrich_tme", True))
-        tme_limit = payload_int("tme_limit", 30, 0, 100)
+        tme_limit = payload_int("tme_limit", 60, 0, 200)
         expand_scope_preset = bool(payload.get("expand_scope_preset", False))
         expand_channel_posts = bool(payload.get("expand_channel_posts", False)) or expand_scope_preset
         channel_posts_query_limit = payload_int("channel_posts_query_limit", 5, 0, 20)
@@ -1561,7 +1567,7 @@ class GroupIntelMixin:
         common_chat_user_limit = payload_int("common_chat_user_limit", 8, 0, 25)
         rpc_budget = payload_int("rpc_budget", 180, 20, 500)
         verify_activity = simple_screen or bool(payload.get("verify_activity", True))
-        activity_check_limit = payload_int("activity_check_limit", 25, 0, 60)
+        activity_check_limit = payload_int("activity_check_limit", 40, 0, 100)
         ai_expand = bool(payload.get("ai_expand", False))
         ai_review = bool(payload.get("ai_review", False))
 
@@ -1915,6 +1921,17 @@ class GroupIntelMixin:
         flood_continues = 0
         flood_continue_wait = 0
         budget_hit = False
+        discovery_budget_hit = False
+
+        # 预算分段：发现阶段最多用部分 RPC，给后面的频道拆讨论群 + 验活留出保底配额，
+        # 避免前面把预算打满导致 activity_checked / linked_chat 全部 0 执行。
+        reserved_rpc = 0
+        if rpc_budget >= 40 and (verify_activity or include_linked):
+            desired_reserve = (activity_check_limit if verify_activity else 0) + (
+                min(max_linked, 20) if include_linked else 0
+            )
+            reserved_rpc = min(desired_reserve, int(rpc_budget * 0.45))
+        discovery_rpc_cap = max(1, rpc_budget - reserved_rpc)
 
         def take_rpc(cost: int = 1) -> bool:
             nonlocal budget_hit
@@ -1927,6 +1944,19 @@ class GroupIntelMixin:
                 return False
             metrics["rpc_used"] += cost
             return True
+
+        def take_discovery_rpc(cost: int = 1) -> bool:
+            nonlocal discovery_budget_hit
+            if flood_hit:
+                return False
+            if reserved_rpc > 0 and metrics["rpc_used"] + cost > discovery_rpc_cap:
+                if not discovery_budget_hit:
+                    discovery_budget_hit = True
+                    push_note(
+                        f"发现阶段已达配额({discovery_rpc_cap}/{rpc_budget})，保留 {reserved_rpc} 次 RPC 用于频道拆群与验活"
+                    )
+                return False
+            return take_rpc(cost)
         async def handle_rpc_exc(exc: BaseException) -> Optional[int]:
             nonlocal flood_hit, flood_continues, flood_continue_wait
             mapped = map_exception_to_status(exc)
@@ -1977,59 +2007,72 @@ class GroupIntelMixin:
         paid_stars_reserved = 0
 
         try:
-            # 1) contacts.search：原生关键词 + 地区/AI 扩展词（分片执行）。
-            for index, item in enumerate(contacts_queries):
-                if flood_hit or not take_rpc():
-                    break
-                try:
-                    res = await client(functions.contacts.SearchRequest(q=item.query, limit=per_query))
-                except BaseException as exc:  # noqa: BLE001
-                    metrics["query_errors"] += 1
-                    err = f"{type(exc).__name__}: {str(exc)[:160]}"
+            primary_contacts_queries = [q for q in contacts_queries if q.template in ("base", "ai_expand")]
+            expanded_contacts_queries = [q for q in contacts_queries if q.template not in ("base", "ai_expand")]
+            contacts_scanned = 0
+
+            async def _run_contacts_batch(batch: list[SearchQuery], *, reserve_tail: int = 0) -> None:
+                nonlocal contacts_scanned
+                for idx, item in enumerate(batch):
+                    if flood_hit:
+                        break
+                    if reserve_tail > 0 and reserved_rpc > 0 and (metrics["rpc_used"] + 1 > discovery_rpc_cap - reserve_tail):
+                        break
+                    if not take_discovery_rpc():
+                        break
+                    contacts_scanned += 1
+                    try:
+                        res = await client(functions.contacts.SearchRequest(q=item.query, limit=per_query))
+                    except BaseException as exc:  # noqa: BLE001
+                        metrics["query_errors"] += 1
+                        err = f"{type(exc).__name__}: {str(exc)[:160]}"
+                        await record_keyword(
+                            item.query, SearchSource.CONTACTS_SEARCH.value, status="error", raw=0, found=0, error=err
+                        )
+                        try:
+                            await _record_query_stat(session, item, raw_count=0, found_count=0, error=err)
+                        except BaseException:  # noqa: BLE001
+                            pass
+                        wait = await handle_rpc_exc(exc)
+                        if wait:
+                            if not candidates and not links and not expand_external_web:
+                                raise self._failure(exc, "精准找群触发限流") from exc
+                            break
+                        continue
+
+                    chats = list(getattr(res, "chats", []) or [])
+                    metrics["raw_chats"] += len(chats)
+                    found = 0
+                    for chat in chats:
+                        if add_candidate(
+                            chat,
+                            source=SearchSource.CONTACTS_SEARCH.value,
+                            query=item.query,
+                            keyword=item.keyword,
+                        ):
+                            found += 1
                     await record_keyword(
-                        item.query, SearchSource.CONTACTS_SEARCH.value, status="error", raw=0, found=0, error=err
+                        item.query, SearchSource.CONTACTS_SEARCH.value, status="ok", raw=len(chats), found=found
                     )
                     try:
-                        await _record_query_stat(session, item, raw_count=0, found_count=0, error=err)
+                        await _record_query_stat(session, item, raw_count=len(chats), found_count=found)
                     except BaseException:  # noqa: BLE001
-                        pass
-                    wait = await handle_rpc_exc(exc)
-                    if wait:
-                        if not candidates and not links and not expand_external_web:
-                            raise self._failure(exc, "精准找群触发限流") from exc
-                        break
-                    continue
+                        self.log.debug("查询绩效记录失败 query=%s", item.query)
 
-                chats = list(getattr(res, "chats", []) or [])
-                metrics["raw_chats"] += len(chats)
-                found = 0
-                for chat in chats:
-                    if add_candidate(
-                        chat,
-                        source=SearchSource.CONTACTS_SEARCH.value,
-                        query=item.query,
-                        keyword=item.keyword,
-                    ):
-                        found += 1
-                await record_keyword(
-                    item.query, SearchSource.CONTACTS_SEARCH.value, status="ok", raw=len(chats), found=found
-                )
-                try:
-                    await _record_query_stat(session, item, raw_count=len(chats), found_count=found)
-                except BaseException:  # noqa: BLE001
-                    self.log.debug("查询绩效记录失败 query=%s", item.query)
+                    await self._report_progress(
+                        session,
+                        task,
+                        stage="searching",
+                        detail=f"联系人搜索「{item.query}」返回 {len(chats)} 个实体（候选 {len(candidates)}）",
+                        scanned=contacts_scanned,
+                        found=len(candidates),
+                        total=len(contacts_queries),
+                    )
+                    if idx < len(batch) - 1:
+                        await sleep_human(2.0, 5.0, rng)
 
-                await self._report_progress(
-                    session,
-                    task,
-                    stage="searching",
-                    detail=f"联系人搜索「{item.query}」返回 {len(chats)} 个实体（候选 {len(candidates)}）",
-                    scanned=index + 1,
-                    found=len(candidates),
-                    total=len(contacts_queries),
-                )
-                if index < len(contacts_queries) - 1:
-                    await sleep_human(2.0, 5.0, rng)
+            # 1) contacts.search（第一段）：先跑用户原始关键词与 AI 扩词。
+            await _run_contacts_batch(primary_contacts_queries)
 
             # 1b) 外部候选：人工粘贴链接 + 可插拔外部网页/目录适配器（只提 t.me 链接后再走 TG 实体验证）。
             link_queue: list[tuple[str, ExtractedLink, str, str]] = [
@@ -2064,7 +2107,7 @@ class GroupIntelMixin:
             if link_queue:
                 lead_extra = {"batch_id": batch_id} if batch_id else None
                 for index, (link_src, link, link_query, link_adapter) in enumerate(link_queue):
-                    if flood_hit or not take_rpc():
+                    if flood_hit or not take_discovery_rpc():
                         for rem_src, rem_link, rem_q, rem_ad in link_queue[index:]:
                             add_pending_candidate(
                                 rem_link,
@@ -2145,11 +2188,11 @@ class GroupIntelMixin:
                     if index < len(link_queue) - 1:
                         await sleep_human(1.0, 2.5, rng)
 
-            # 1c) 长尾召回不足时补主题限定短核心词（不参与评分）。
-            if expand_short and short_items and not flood_hit and not budget_hit and len(candidates) < per_query:
+            # 1c) 主题限定短核心词（不参与评分）：短词召回率最高，不再被 50 候选门槛拦截。
+            if expand_short and short_items and not flood_hit and not budget_hit and not discovery_budget_hit:
                 short_run = len(short_items)
                 for index, item in enumerate(short_items):
-                    if flood_hit or not take_rpc():
+                    if flood_hit or not take_discovery_rpc():
                         short_run = index
                         break
                     try:
@@ -2195,15 +2238,20 @@ class GroupIntelMixin:
                     if index < short_run - 1:
                         await sleep_human(2.0, 5.0, rng)
 
-            metrics["queries"] += short_run
+            # 1d) contacts.search（第二段）：地区/城市/后缀长尾扩展词后置，并给消息反查留出配额。
+            if expanded_contacts_queries and not flood_hit and not budget_hit and not discovery_budget_hit:
+                msg_reserve = min(len(msg_query_pool) * max(1, message_pages), 10) if msg_query_pool else 0
+                await _run_contacts_batch(expanded_contacts_queries, reserve_tail=msg_reserve)
+
+            metrics["queries"] = contacts_scanned + short_run
             metrics["short_queries"] = short_run
-            total_queries = len(contacts_queries) + short_run
+            total_queries = contacts_scanned + short_run
 
             # 2) messages.searchGlobal（支持翻页 + 精准记录群内消息命中次数）。
-            if msg_query_pool and not flood_hit and not budget_hit:
+            if msg_query_pool and not flood_hit and not budget_hit and not discovery_budget_hit:
                 fallback_done: set[str] = set()
                 for index, item in enumerate(msg_query_pool):
-                    if flood_hit or budget_hit:
+                    if flood_hit or budget_hit or discovery_budget_hit:
                         break
                     attempts = [item.query]
                     for candidate in (item.keyword, item.query.split()[0] if item.query.split() else ""):
@@ -2214,7 +2262,7 @@ class GroupIntelMixin:
                     raw_total = 0
                     used_queries: list[str] = []
                     for attempt in attempts:
-                        if flood_hit or budget_hit:
+                        if flood_hit or budget_hit or discovery_budget_hit:
                             break
                         if attempt != item.query and attempt in fallback_done:
                             continue
@@ -2226,7 +2274,7 @@ class GroupIntelMixin:
                         attempt_found = 0
                         errored = False
                         for page_num in range(message_pages):
-                            if not take_rpc():
+                            if not take_discovery_rpc():
                                 errored = True
                                 break
                             try:
@@ -2323,66 +2371,17 @@ class GroupIntelMixin:
                         found=len(candidates),
                         total=len(msg_query_pool),
                     )
-                    if flood_hit or budget_hit:
+                    if flood_hit or budget_hit or discovery_budget_hit:
                         break
                     if index < len(msg_query_pool) - 1:
                         await sleep_human(3.0, 6.0, rng)
 
-            # 2b) 跨账号共享本地历史群库（tsvector + pg_trgm），按账号分片核验。
-            if not flood_hit and not budget_hit:
-                local_profiles: list[GroupProfile] = []
-                local_seen: set[int] = set()
-                local_keywords = list(dict.fromkeys([*keywords, *_keyword_tokens(keywords)]))[:12]
-                for keyword in local_keywords:
-                    try:
-                        matches = await search_local_profiles(
-                            session,
-                            keyword,
-                            limit=20,
-                            account_ids=None,
-                            only_public=True,
-                            only_groups=True,
-                            dedupe_by_chat=True,
-                        )
-                    except BaseException as exc:  # noqa: BLE001
-                        metrics["local_errors"] += 1
-                        self.log.debug("本地群库检索失败 keyword=%s error=%s", keyword, exc)
-                        continue
-                    for match in matches:
-                        profile = match.profile
-                        chat_id = int(profile.tg_chat_id or 0)
-                        if not chat_id or chat_id in local_seen:
-                            continue
-                        local_seen.add(chat_id)
-                        local_profiles.append(profile)
-                if shard_mode:
-                    local_profiles = self._shard_list(local_profiles, account_index, account_count)
-                for index, profile in enumerate(local_profiles):
-                    if flood_hit or not take_rpc():
-                        break
-                    username = str(profile.username or "").lstrip("@")
-                    if not username or int(profile.tg_chat_id or 0) in candidates:
-                        continue
-                    try:
-                        resolved = await client(functions.contacts.ResolveUsernameRequest(username=username))
-                        chats = list(getattr(resolved, "chats", []) or [])
-                        if chats and add_candidate(
-                            chats[0],
-                            source=SearchSource.LOCAL_INDEX.value,
-                            query="",
-                            keyword=keywords[0],
-                        ):
-                            metrics["local_found"] += 1
-                    except BaseException as exc:  # noqa: BLE001
-                        metrics["local_errors"] += 1
-                        if await handle_rpc_exc(exc):
-                            break
-                    if index < len(local_profiles) - 1:
-                        await sleep_human(1.0, 2.0, rng)
+            # 2b) 已移除「本地历史群库逐条 ResolveUsername」：库里已有群不再消耗发现 RPC，
+            # 把配额留给新群召回、频道拆讨论群与验活。
 
             # 2c) 已入群图扩散：匹配同主题已加入的群，并从最近消息挖外链与邀请码。
             matched_dialog_ids: list[int] = []
-            if scan_joined_groups and not flood_hit and not budget_hit:
+            if scan_joined_groups and not flood_hit and not budget_hit and not discovery_budget_hit:
                 joined_rows = list(
                     await session.scalars(
                         select(Dialog)
@@ -2404,7 +2403,7 @@ class GroupIntelMixin:
                 matched_dialog_ids = [int(dlg.tg_chat_id) for dlg in matched_dialogs if getattr(dlg, "tg_chat_id", None)]
                 joined_entities: list[Any] = []
                 for dlg in matched_dialogs:
-                    if flood_hit or not take_rpc():
+                    if flood_hit or not take_discovery_rpc():
                         break
                     try:
                         entity = await self._resolve_entity(client, dlg, session)
@@ -2422,7 +2421,7 @@ class GroupIntelMixin:
                         if await handle_rpc_exc(exc):
                             break
                         continue
-                if expand_channel_messages and joined_entities and not flood_hit and not budget_hit:
+                if expand_channel_messages and joined_entities and not flood_hit and not budget_hit and not discovery_budget_hit:
                     await self._expand_from_messages(
                         client,
                         session,
@@ -2440,13 +2439,13 @@ class GroupIntelMixin:
                         source_tag=SearchSource.JOINED_GROUP_GRAPH.value,
                         extra_raw={"batch_id": batch_id} if batch_id else None,
                         on_rpc_error=handle_rpc_exc,
-                        on_rpc=take_rpc,
+                        on_rpc=take_discovery_rpc,
                     )
 
             # 2d) 可选：公开频道帖子搜索（channels.searchPosts，默认关闭）。仅产频道种子/贴内链接，绝不直接当精准群。
-            if post_query_pool and not flood_hit and not budget_hit:
+            if post_query_pool and not flood_hit and not budget_hit and not discovery_budget_hit:
                 for index, item in enumerate(post_query_pool):
-                    if flood_hit or not take_rpc():
+                    if flood_hit or not take_discovery_rpc():
                         break
                     paid_request_stars = paid_stars_remaining
                     try:
@@ -2517,7 +2516,7 @@ class GroupIntelMixin:
                 if post_extra_links:
                     lead_extra = {"batch_id": batch_id} if batch_id else None
                     for idx_p, (p_src, p_link, p_q, _) in enumerate(post_extra_links[:20]):
-                        if flood_hit or not take_rpc():
+                        if flood_hit or not take_discovery_rpc():
                             add_pending_candidate(
                                 p_link,
                                 source=p_src,
@@ -2606,14 +2605,36 @@ class GroupIntelMixin:
                     ids.append(cid)
                 return ids
 
-            # 3a) 图扩散之前先验活：这一步之后全是 GetFullChannel 批量，最容易吃 FloodWait，
-            # 一旦限流会把验活整段跳过，所有讨论组只能停在「待确认」。
+            async def _load_known_chat_ids(chat_ids: list[int]) -> set[int]:
+                """查出库里已存在的群 ID：验活 / GetFullChannel / t.me 富化全部让新群排前面。"""
+                if not chat_ids:
+                    return set()
+                try:
+                    rows = list(
+                        await session.scalars(
+                            select(GroupProfile.tg_chat_id)
+                            .where(GroupProfile.tg_chat_id.in_(chat_ids))
+                            .distinct()
+                        )
+                    )
+                    return {int(cid) for cid in rows if cid is not None}
+                except BaseException:  # noqa: BLE001
+                    return set()
+
+            # 3a) 图扩散之前先验活（新群优先）：若后面还要拆频道 linked_chat，留出一部分验活名额给新拆出的讨论群。
+            initial_eligible = _eligible_ids()
+            known_chat_ids = await _load_known_chat_ids(initial_eligible)
             if verify_activity:
+                first_pass_limit = (
+                    max(1, int(activity_check_limit * 0.7))
+                    if (include_linked and max_linked and channel_seeds and activity_check_limit >= 10)
+                    else activity_check_limit
+                )
                 flood_hit = (await self._verify_activity_batch(
                     client,
                     candidates,
-                    _eligible_ids(),
-                    limit=activity_check_limit,
+                    initial_eligible,
+                    limit=first_pass_limit,
                     keywords=scoring_keywords,
                     country=country,
                     languages=languages,
@@ -2624,6 +2645,7 @@ class GroupIntelMixin:
                     flood_hit=flood_hit,
                     budget_hit=budget_hit,
                     rng=rng,
+                    known_chat_ids=known_chat_ids,
                 )) or flood_hit
 
             def _on_channel_graph_chat(chat: Any, source_tag: str, seed_id: Optional[int]) -> None:
@@ -2638,54 +2660,10 @@ class GroupIntelMixin:
                         evidence_extra={"seed_chat_id": seed_id, "via": normalize_search_source(source_tag)},
                     )
 
-            if expand_recommendations and recommendation_channels and channel_seeds and not flood_hit and not budget_hit:
-                rec_hits = await self._expand_recommendations(
-                    client,
-                    session,
-                    account,
-                    channel_seeds,
-                    task=task,
-                    query=", ".join(keywords[:3]),
-                    channel_limit=recommendation_channels,
-                    rng=rng,
-                    metrics=metrics,
-                    store_directly=False,
-                    on_chat=_on_channel_graph_chat,
-                    on_rpc_error=handle_rpc_exc,
-                    on_rpc=take_rpc,
-                )
-                # 相似频道推荐出来的新频道也加入 linked_chat 种子列表
-                for item in rec_hits:
-                    cid = int(item.get("tg_chat_id") or 0)
-                    if cid and cid not in seen_seed_ids and cid in candidates:
-                        ch = candidates[cid]["chat"]
-                        if bool(getattr(ch, "broadcast", False)) and getattr(ch, "username", None):
-                            channel_seeds.append(ch)
-                            seen_seed_ids.add(cid)
-
-            if expand_channel_messages and message_channels and channel_seeds and not flood_hit and not budget_hit:
-                await self._expand_from_messages(
-                    client,
-                    session,
-                    account,
-                    channel_seeds,
-                    task=task,
-                    query=", ".join(keywords[:3]),
-                    channel_limit=message_channels,
-                    message_limit=message_limit,
-                    max_links=30,
-                    rng=rng,
-                    metrics=metrics,
-                    store_directly=False,
-                    on_chat=_on_channel_graph_chat,
-                    source_tag=SearchSource.CHANNEL_MESSAGE_LINK.value,
-                    extra_raw={"batch_id": batch_id} if batch_id else None,
-                    on_rpc_error=handle_rpc_exc,
-                    on_rpc=take_rpc,
-                )
-
+            # 3b) 优先从频道拆 linked_chat 讨论群：这是频道转讨论群转化率最高的一步，允许使用预留 RPC。
             if include_linked and max_linked and channel_seeds and not flood_hit and not budget_hit:
-                seeds = channel_seeds[:max_linked]
+                linked_cap = min(max_linked, 20) if discovery_budget_hit else max_linked
+                seeds = channel_seeds[:linked_cap]
                 for index, seed in enumerate(seeds):
                     if flood_hit or not take_rpc():
                         break
@@ -2741,8 +2719,54 @@ class GroupIntelMixin:
                             total=len(seeds),
                         )
 
-            # 3b) 可选：已知用户 → 共同群图扩展（默认关闭，低优先级执行，仅限本账号可解析实体且受严格人数上限约束）。
-            if expand_common_chats and common_chat_user_limit > 0 and not flood_hit and not budget_hit:
+            if expand_recommendations and recommendation_channels and channel_seeds and not flood_hit and not budget_hit and not discovery_budget_hit:
+                rec_hits = await self._expand_recommendations(
+                    client,
+                    session,
+                    account,
+                    channel_seeds,
+                    task=task,
+                    query=", ".join(keywords[:3]),
+                    channel_limit=recommendation_channels,
+                    rng=rng,
+                    metrics=metrics,
+                    store_directly=False,
+                    on_chat=_on_channel_graph_chat,
+                    on_rpc_error=handle_rpc_exc,
+                    on_rpc=take_discovery_rpc,
+                )
+                # 相似频道推荐出来的新频道也加入 linked_chat 种子列表
+                for item in rec_hits:
+                    cid = int(item.get("tg_chat_id") or 0)
+                    if cid and cid not in seen_seed_ids and cid in candidates:
+                        ch = candidates[cid]["chat"]
+                        if bool(getattr(ch, "broadcast", False)) and getattr(ch, "username", None):
+                            channel_seeds.append(ch)
+                            seen_seed_ids.add(cid)
+
+            if expand_channel_messages and message_channels and channel_seeds and not flood_hit and not budget_hit and not discovery_budget_hit:
+                await self._expand_from_messages(
+                    client,
+                    session,
+                    account,
+                    channel_seeds,
+                    task=task,
+                    query=", ".join(keywords[:3]),
+                    channel_limit=message_channels,
+                    message_limit=message_limit,
+                    max_links=30,
+                    rng=rng,
+                    metrics=metrics,
+                    store_directly=False,
+                    on_chat=_on_channel_graph_chat,
+                    source_tag=SearchSource.CHANNEL_MESSAGE_LINK.value,
+                    extra_raw={"batch_id": batch_id} if batch_id else None,
+                    on_rpc_error=handle_rpc_exc,
+                    on_rpc=take_discovery_rpc,
+                )
+
+            # 3c) 可选：已知用户 → 共同群图扩展（默认关闭，低优先级执行，仅限本账号可解析实体且受严格人数上限约束）。
+            if expand_common_chats and common_chat_user_limit > 0 and not flood_hit and not budget_hit and not discovery_budget_hit:
                 seed_chat_scope = list(dict.fromkeys([*list(candidates.keys()), *matched_dialog_ids]))[:50]
                 member_stmt = select(GroupMember).where(GroupMember.is_bot.is_(False))
                 if seed_chat_scope:
@@ -2781,7 +2805,7 @@ class GroupIntelMixin:
 
                 common_checked = 0
                 for uid in user_ids_pool:
-                    if common_checked >= common_chat_user_limit or flood_hit or budget_hit:
+                    if common_checked >= common_chat_user_limit or flood_hit or budget_hit or discovery_budget_hit:
                         break
                     try:
                         input_user = await client.get_input_entity(uid)
@@ -2792,7 +2816,7 @@ class GroupIntelMixin:
                         if await handle_rpc_exc(exc):
                             break
                         continue
-                    if not take_rpc():
+                    if not take_discovery_rpc():
                         break
                     try:
                         res = await client(
@@ -2819,6 +2843,9 @@ class GroupIntelMixin:
 
             # 4) 优先排序后再调 GetFullChannel（先过滤硬淘汰项、复用 24h 内已完整校验的本地档案）。
             eligible_ids = _eligible_ids()
+            new_eligible = [cid for cid in eligible_ids if cid not in known_chat_ids]
+            if new_eligible:
+                known_chat_ids |= await _load_known_chat_ids(new_eligible)
 
             if eligible_ids:
                 fresh_cutoff = _now() - timedelta(hours=24)
@@ -2839,7 +2866,7 @@ class GroupIntelMixin:
                         candidates[cid]["cached"] = row
                         metrics["full_cached"] += 1
 
-            # 4a) 验活：图扩散新增的候选也一起验（已验过的跳过），总次数仍受 activity_check_limit 约束。
+            # 4a) 验活：图扩散新增的候选也一起验（已验过的跳过，新群优先），总次数仍受 activity_check_limit 约束。
             if verify_activity and metrics["activity_checked"] < activity_check_limit:
                 flood_hit = (await self._verify_activity_batch(
                     client,
@@ -2856,11 +2883,13 @@ class GroupIntelMixin:
                     flood_hit=flood_hit,
                     budget_hit=budget_hit,
                     rng=rng,
+                    known_chat_ids=known_chat_ids,
                 )) or flood_hit
 
             uncached_ids = [cid for cid in eligible_ids if candidates[cid]["cached"] is None]
             uncached_ids.sort(
                 key=lambda cid: (
+                    0 if cid in known_chat_ids else 1,
                     score_group(
                         title=str(getattr(candidates[cid]["chat"], "title", "") or ""),
                         username=getattr(candidates[cid]["chat"], "username", None),
@@ -2891,11 +2920,7 @@ class GroupIntelMixin:
                         await sleep_human(1.0, 2.5, rng)
 
             if enrich_tme:
-                need_tme = [
-                    cid
-                    for cid in eligible_ids
-                    if candidates[cid]["full"] is None and candidates[cid]["cached"] is None
-                ][:tme_limit]
+                need_tme = [cid for cid in uncached_ids if candidates[cid]["full"] is None][:tme_limit]
                 if need_tme:
                     await self._enrich_candidates_from_tme(candidates, need_tme, metrics=metrics)
                     for cid in need_tme:
@@ -3038,8 +3063,9 @@ class GroupIntelMixin:
                     if activity is None:
                         if flood_hit or budget_hit:
                             # 限流或 RPC 预算耗尽导致验活没跑完：不能把整批合格群都扔进待确认，
-                            # 按评分兜底，至少让高分群先入库。
-                            status = classify(final_score, min_score=min_score)
+                            # 按评分兜底，至少让高分群先入库。未指定地区和语言时少了 30 分上限，门槛同步降到 45。
+                            fallback_min = min_score if (country or languages) else min(min_score, 45)
+                            status = classify(final_score, min_score=fallback_min)
                             metrics["score_fallback"] = metrics.get("score_fallback", 0) + 1
                             if status == "accepted":
                                 reasons.append("限流/预算不足未验活，按评分保留")

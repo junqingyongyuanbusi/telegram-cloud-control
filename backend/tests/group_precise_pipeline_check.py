@@ -1437,6 +1437,163 @@ async def test_batch_merge_and_hydration() -> None:
     assert batch_out.source_stats["unverified_pending"] == 1
 
 
+async def test_funnel_rpc_reserve_and_new_group_priority() -> None:
+    """发现阶段必须给频道拆讨论群 + 验活留出 RPC，且新群优先验活、短词不被候选数门槛拦掉。"""
+    orig_sleep = worker_gi.sleep_human
+    orig_upsert = worker_gi.upsert_profile
+    worker_gi.sleep_human = _noop_sleep
+    try:
+        async def _fake_upsert(_session: Any, *, tg_chat_id: int, **_kwargs: Any):
+            return SimpleNamespace(id=uuid.uuid5(uuid.NAMESPACE_DNS, f"funnel-{tg_chat_id}"))
+
+        worker_gi.upsert_profile = _fake_upsert
+
+        class _KnownSession(_FakeSession):
+            async def scalars(self, stmt: Any) -> _FakeScalars:
+                text = str(stmt)
+                if "group_profiles.tg_chat_id" in text and "DISTINCT" in text.upper():
+                    return _FakeScalars([9501])
+                return _FakeScalars([])
+
+        class _FunnelClient:
+            def __init__(self) -> None:
+                self.search_queries: list[str] = []
+                self.activity_order: list[int] = []
+                self.linked_checked: list[int] = []
+
+            async def __call__(self, req: Any) -> Any:
+                if isinstance(req, functions.contacts.SearchRequest):
+                    self.search_queries.append(req.q)
+                    if len(self.search_queries) == 1:
+                        return SimpleNamespace(
+                            chats=[
+                                Channel(id=9501, title="Forex Trading Group", username="known_9501", participants_count=8000),
+                                Channel(id=9502, title="Forex Chat", username="new_9502", participants_count=80),
+                                Channel(
+                                    id=9503,
+                                    title="Forex Signals CH",
+                                    username="ch_9503",
+                                    megagroup=False,
+                                    broadcast=True,
+                                    participants_count=5000,
+                                ),
+                            ]
+                        )
+                    return SimpleNamespace(chats=[])
+                if isinstance(req, functions.channels.GetFullChannelRequest):
+                    cid = int(getattr(req.channel, "id", 0))
+                    if cid == 9503:
+                        self.linked_checked.append(cid)
+                        linked = Channel(id=9504, title="Forex Signals Discuss", username="linked_9504", participants_count=400)
+                        return SimpleNamespace(
+                            full_chat=SimpleNamespace(about="Forex signals", participants_count=5000, linked_chat_id=9504),
+                            chats=[linked],
+                        )
+                    return SimpleNamespace(
+                        full_chat=SimpleNamespace(about="Forex group", participants_count=100, linked_chat_id=None),
+                        chats=[],
+                    )
+                return SimpleNamespace(chats=[], messages=[])
+
+            async def iter_messages(self, chat: Any, limit: int = 20):
+                self.activity_order.append(int(getattr(chat, "id", 0)))
+                when = datetime.now(tz=timezone.utc)
+                yield SimpleNamespace(date=when, message="forex discussion", sender_id=1)
+
+        client = _FunnelClient()
+        account, task = _make_account_and_task(
+            {
+                "mode": "precise",
+                "keywords": ["Forex", "Gold", "Trading", "XAUUSD"],
+                "country": "TH",
+                "languages": ["th", "en"],
+                "limit": 2,
+                "max_queries": 50,
+                "contacts_query_limit": 50,
+                "rpc_budget": 45,
+                "expand_short_queries": True,
+                "short_query_limit": 2,
+                "search_messages": False,
+                "scan_joined_groups": False,
+                "expand_recommendations": False,
+                "expand_channel_messages": False,
+                "include_linked_groups": True,
+                "max_linked_chats": 5,
+                "enrich_tme": False,
+                "verify_activity": True,
+                "activity_check_limit": 1,
+                "simple_screen": True,
+            }
+        )
+        res = await _Harness(client)._search_groups_precise(_KnownSession(), task, account, task.payload)
+
+        assert res["metrics"]["short_queries"] >= 1, "即使候选数已达 per_query，也应执行短词召回"
+        assert 9503 in client.linked_checked, "发现阶段打满配额后仍应保留 RPC 给频道拆 linked_chat"
+        assert res["metrics"]["linked_found"] == 1, res["metrics"]
+        assert client.activity_order == [9502], f"新群 9502 应排在已知大群 9501 前面验活：{client.activity_order}"
+        assert res["source_stats"]["rpc_used"] <= 45, res["source_stats"]
+    finally:
+        worker_gi.sleep_human = orig_sleep
+        worker_gi.upsert_profile = orig_upsert
+
+
+async def test_fallback_threshold_without_region_or_language() -> None:
+    """未传地区和语言时少了 30 分上限，预算兜底门槛应自动降到 45，避免无简介合格新群全卡在待确认。"""
+    orig_sleep = worker_gi.sleep_human
+    orig_upsert = worker_gi.upsert_profile
+    worker_gi.sleep_human = _noop_sleep
+    try:
+        async def _fake_upsert(_session: Any, *, tg_chat_id: int, **_kwargs: Any):
+            return SimpleNamespace(id=uuid.uuid5(uuid.NAMESPACE_DNS, f"noregion-{tg_chat_id}"))
+
+        worker_gi.upsert_profile = _fake_upsert
+
+        class _NoRegionBudgetClient:
+            async def __call__(self, req: Any) -> Any:
+                if isinstance(req, functions.contacts.SearchRequest):
+                    return SimpleNamespace(
+                        chats=[
+                            # 无 about、无地区/语言配置：name(30) + intent(15) = 45
+                            Channel(id=9601, title="Forex Trading Group", username="fx_noregion_9601", participants_count=120)
+                        ]
+                    )
+                return SimpleNamespace(chats=[], messages=[])
+
+            async def iter_messages(self, _chat: Any, limit: int = 20):
+                when = datetime.now(tz=timezone.utc)
+                yield SimpleNamespace(date=when, message="hello forex", sender_id=1)
+
+        account, task = _make_account_and_task(
+            {
+                "mode": "precise",
+                "keywords": ["Forex"] + [f"fx_kw_{i}" for i in range(19)],
+                "country": None,
+                "languages": [],
+                "max_queries": 20,
+                "contacts_query_limit": 1,
+                "rpc_budget": 20,
+                "search_messages": True,
+                "message_search_queries": 20,
+                "message_search_pages": 5,
+                "expand_short_queries": False,
+                "scan_joined_groups": False,
+                "expand_recommendations": False,
+                "expand_channel_messages": False,
+                "include_linked_groups": False,
+                "enrich_tme": False,
+                "verify_activity": True,
+                "activity_check_limit": 5,
+                "simple_screen": True,
+            }
+        )
+        res = await _Harness(_NoRegionBudgetClient())._search_groups_precise(_FakeSession(), task, account, task.payload)
+        assert res["accepted"] == 1, res
+        assert res["source_stats"]["score_fallback"] == 1, res["source_stats"]
+    finally:
+        worker_gi.sleep_human = orig_sleep
+        worker_gi.upsert_profile = orig_upsert
+
+
 async def _run_all() -> None:
     await test_helpers_and_ai_fallback()
     await test_expand_from_messages_tme_and_flood()
@@ -1451,6 +1608,8 @@ async def _run_all() -> None:
     await test_simple_screen_activity_and_speakable()
     await test_simple_screen_flood_score_fallback()
     await test_simple_screen_budget_score_fallback()
+    await test_funnel_rpc_reserve_and_new_group_priority()
+    await test_fallback_threshold_without_region_or_language()
     await test_batch_merge_and_hydration()
     print("group_precise_pipeline_check: ok")
 

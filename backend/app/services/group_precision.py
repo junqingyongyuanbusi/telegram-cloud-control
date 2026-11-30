@@ -20,7 +20,7 @@ from typing import Any, Iterable, Mapping, Optional, Sequence
 from app.services.group_sources import compute_source_trust
 # ---------------------------------------------------------------- 词典
 
-#: 主题词：英文 / 泰文 / 中文 / 本地语。键是内部规范主题。
+#: 主题词：英文 / 泰文 / 中文 / 马来印尼 / 越语 / 阿语 / 俄语 / 西葡语 / 行业高频词。键是内部规范主题。
 TOPIC_TERMS: dict[str, tuple[str, ...]] = {
     "forex": (
         "forex",
@@ -28,6 +28,40 @@ TOPIC_TERMS: dict[str, tuple[str, ...]] = {
         "foreign exchange",
         "currency trading",
         "pips",
+        "eurusd",
+        "gbpusd",
+        "usdjpy",
+        "gbpjpy",
+        "us30",
+        "nas100",
+        "mt4",
+        "mt5",
+        "metatrader",
+        "mql4",
+        "mql5",
+        "smc",
+        "ict",
+        "price action",
+        "scalping",
+        "swing trading",
+        "prop firm",
+        "propfirm",
+        "ftmo",
+        "funded trader",
+        "funded account",
+        "copy trading",
+        "copytrade",
+        "broker",
+        "exness",
+        "xm",
+        "icmarkets",
+        "ic markets",
+        "pepperstone",
+        "fbs",
+        "hfm",
+        "octafx",
+        "vantage",
+        "tickmill",
         "ฟอเร็กซ์",
         "ฟอเรกซ์",
         "แลกเปลี่ยนเงิน",
@@ -37,16 +71,50 @@ TOPIC_TERMS: dict[str, tuple[str, ...]] = {
         "外匯",
         "汇率",
         "炒汇",
+        "喊单",
+        "实盘",
+        "返佣",
+        "فوركس",
+        "توصيات فوركس",
+        "تداول العملات",
+        "форекс",
+        "форекс сигналы",
+        "валютный рынок",
+        "divisas",
+        "señales forex",
+        "senales forex",
+        "tín hiệu forex",
+        "tin hieu forex",
+        "sàn forex",
+        "analisa forex",
+        "sinyal forex",
     ),
     "gold": (
         "gold",
         "xauusd",
         "xau",
+        "xau/usd",
         "emas",
         "ทองคำ",
         "ทอง",
+        "เทรดทอง",
+        "ซิกแนลทอง",
         "黄金",
         "黃金",
+        "现货黄金",
+        "伦敦金",
+        "炒金",
+        "ذهب",
+        "توصيات ذهب",
+        "الذهب",
+        "золото",
+        "oro",
+        "trading oro",
+        "ouro",
+        "vàng",
+        "giao dịch vàng",
+        "signal emas",
+        "analisa emas",
     ),
     "stock": (
         "stock",
@@ -66,6 +134,17 @@ TOPIC_TERMS: dict[str, tuple[str, ...]] = {
         "马股",
         "美股",
         "港股",
+        "chứng khoán",
+        "cổ phiếu",
+        "nifty",
+        "sensex",
+        "banknifty",
+        "أسهم",
+        "الاسهم",
+        "акции",
+        "acciones",
+        "ações",
+        "bovespa",
     ),
     "crypto": (
         "crypto",
@@ -85,19 +164,39 @@ TOPIC_TERMS: dict[str, tuple[str, ...]] = {
         "币圈",
         "虚拟币",
         "区块链",
+        "kripto",
+        "крипта",
+        "криптовалюта",
+        "كريبتو",
+        "بيتكوين",
     ),
     "trading": (
         "trading",
         "trade",
         "trader",
         "traders",
+        "tradingview",
+        "signals",
+        "signal",
+        "ea",
+        "expert advisor",
         "เทรด",
         "นักเทรด",
         "เทรดเดอร์",
+        "สอนเทรด",
         "交易",
+        "交易员",
         "投资",
         "投資",
+        "量化",
         "pelaburan",
+        "تداول",
+        "توصيات",
+        "трейдинг",
+        "трейдер",
+        "giao dịch",
+        "đầu tư",
+        "analisa",
     ),
     "property": (
         "property",
@@ -130,17 +229,56 @@ TOPIC_TERMS: dict[str, tuple[str, ...]] = {
 TOPIC_ALIASES: dict[str, str] = {
     "forex": "forex",
     "fx": "forex",
+    "eurusd": "forex",
+    "gbpusd": "forex",
+    "usdjpy": "forex",
+    "us30": "forex",
+    "nas100": "forex",
+    "mt4": "forex",
+    "mt5": "forex",
+    "metatrader": "forex",
+    "smc": "forex",
+    "ict": "forex",
+    "price action": "forex",
+    "prop firm": "forex",
+    "ftmo": "forex",
+    "funded": "forex",
+    "scalping": "forex",
+    "copy trading": "forex",
+    "exness": "forex",
+    "xm": "forex",
+    "icmarkets": "forex",
+    "pepperstone": "forex",
+    "fbs": "forex",
+    "octafx": "forex",
+    "vantage": "forex",
     "外汇": "forex",
     "外匯": "forex",
+    "喊单": "forex",
+    "实盘": "forex",
+    "返佣": "forex",
     "ฟอเร็กซ์": "forex",
     "ฟอเรกซ์": "forex",
+    "فوركس": "forex",
+    "توصيات فوركس": "forex",
+    "форекс": "forex",
+    "divisas": "forex",
     "gold": "gold",
     "xauusd": "gold",
     "xau": "gold",
     "emas": "gold",
     "ทองคำ": "gold",
+    "เทรดทอง": "gold",
     "黄金": "gold",
     "黃金": "gold",
+    "现货黄金": "gold",
+    "伦敦金": "gold",
+    "ذهب": "gold",
+    "توصيات ذهب": "gold",
+    "золото": "gold",
+    "oro": "gold",
+    "ouro": "gold",
+    "vàng": "gold",
     "stock": "stock",
     "stocks": "stock",
     "saham": "stock",
@@ -149,6 +287,8 @@ TOPIC_ALIASES: dict[str, str] = {
     "tfex": "stock",
     "หุ้น": "stock",
     "股票": "stock",
+    "chứng khoán": "stock",
+    "nifty": "stock",
     "crypto": "crypto",
     "bitcoin": "crypto",
     "btc": "crypto",
@@ -157,12 +297,17 @@ TOPIC_ALIASES: dict[str, str] = {
     "คริปโต": "crypto",
     "加密货币": "crypto",
     "币圈": "crypto",
+    "kripto": "crypto",
+    "крипта": "crypto",
     "trading": "trading",
     "trade": "trading",
     "trader": "trading",
     "traders": "trading",
+    "tradingview": "trading",
     "เทรด": "trading",
     "交易": "trading",
+    "تداول": "trading",
+    "трейдинг": "trading",
     "property": "property",
     "real estate": "property",
     "hartanah": "property",
@@ -175,7 +320,7 @@ TOPIC_ALIASES: dict[str, str] = {
     "招聘": "jobs",
 }
 
-#: 地区词：用于判断「这个群是否属于目标国家」的文本证据（含城市、货币、本地交易所等强特征）。
+#: 地区词：用于判断「这个群是否属于目标国家」的文本证据（含城市、货币、本地银行/支付方式、监管机构等地域指纹）。
 REGION_TERMS: dict[str, tuple[str, ...]] = {
     "MY": (
         "malaysia",
@@ -197,10 +342,15 @@ REGION_TERMS: dict[str, tuple[str, ...]] = {
         "ringgit",
         "bursa malaysia",
         "klse",
+        "maybank",
+        "cimb",
+        "touch n go",
+        "tng",
+        "duitnow",
         "马股",
         "令吉",
     ),
-    "SG": ("singapore", "singaporean", "新加坡", "獅城", "jurong", "woodlands", "sgd", "sgx"),
+    "SG": ("singapore", "singaporean", "新加坡", "獅城", "jurong", "woodlands", "sgd", "sgx", "paynow", "dbs", "ocbc", "mas"),
     "ID": (
         "indonesia",
         "indonesian",
@@ -214,6 +364,15 @@ REGION_TERMS: dict[str, tuple[str, ...]] = {
         "idr",
         "rupiah",
         "ihsg",
+        "bappebti",
+        "ojk",
+        "bca",
+        "bri",
+        "mandiri",
+        "dana",
+        "ovo",
+        "gopay",
+        "qris",
     ),
     "TH": (
         "thailand",
@@ -233,38 +392,142 @@ REGION_TERMS: dict[str, tuple[str, ...]] = {
         "บาท",
         "หุ้นไทย",
         "tfex",
+        "promptpay",
+        "kasikorn",
+        "kbank",
+        "scb",
+        "bitkub",
         "泰国",
         "泰國",
     ),
-    "VN": ("vietnam", "vietnamese", "việt nam", "hanoi", "hồ chí minh", "saigon", "vnd", "越南"),
-    "PH": ("philippines", "philippine", "filipino", "pinoy", "manila", "cebu", "php", "peso", "菲律宾", "菲律賓"),
-    "TW": ("taiwan", "taipei", "kaohsiung", "twd", "台股", "台湾", "台灣"),
-    "HK": ("hong kong", "hongkong", "hkd", "港股", "香港"),
-    "JP": ("japan", "japanese", "tokyo", "osaka", "jpy", "nikkei", "日本", "日股"),
-    "KR": ("korea", "korean", "seoul", "krw", "kospi", "韩国", "韓國"),
-    "IN": ("india", "indian", "mumbai", "delhi", "bangalore", "inr", "nifty", "sensex", "印度"),
-    "AE": ("dubai", "uae", "abu dhabi", "emirates", "aed", "迪拜", "阿联酋"),
-    "AU": ("australia", "australian", "sydney", "melbourne", "aud", "asx", "澳洲", "澳大利亚"),
-    "US": ("united states", "usa", "america", "new york", "nasdaq", "nyse", "wall street", "美国", "美國", "美股"),
-    "GB": ("united kingdom", "uk", "britain", "england", "london", "gbp", "ftse", "英国", "英國"),
-    "DE": ("germany", "german", "berlin", "frankfurt", "dax", "德国", "德國"),
-    "FR": ("france", "french", "paris", "cac40", "法国", "法國"),
-    "BR": ("brazil", "brazilian", "brasil", "sao paulo", "brl", "bovespa", "巴西"),
-    "RU": ("russia", "russian", "moscow", "москва", "россия", "rub", "俄罗斯", "俄羅斯"),
+    "VN": (
+        "vietnam",
+        "vietnamese",
+        "việt nam",
+        "hanoi",
+        "hà nội",
+        "hồ chí minh",
+        "ho chi minh",
+        "saigon",
+        "sài gòn",
+        "da nang",
+        "vnd",
+        "vietcombank",
+        "techcombank",
+        "momo",
+        "zalopay",
+        "越南",
+    ),
+    "PH": (
+        "philippines",
+        "philippine",
+        "filipino",
+        "pinoy",
+        "manila",
+        "cebu",
+        "davao",
+        "makati",
+        "php",
+        "peso",
+        "gcash",
+        "maya",
+        "paymaya",
+        "bdo",
+        "bpi",
+        "菲律宾",
+        "菲律賓",
+    ),
+    "TW": ("taiwan", "taipei", "kaohsiung", "taichung", "twd", "台股", "台湾", "台灣", "台幣", "新台幣"),
+    "HK": ("hong kong", "hongkong", "hkd", "港股", "香港", "sfc", "fps", "轉數快"),
+    "CN": ("中国", "中國", "大陆", "大陸", "国内", "國內", "人民币", "人民幣", "支付宝", "支付寶", "微信", "wechat"),
+    "JP": ("japan", "japanese", "tokyo", "osaka", "jpy", "nikkei", "日本", "日股", "日経"),
+    "KR": ("korea", "korean", "seoul", "krw", "kospi", "韩国", "韓國", "한국", "서울"),
+    "IN": (
+        "india",
+        "indian",
+        "mumbai",
+        "delhi",
+        "bangalore",
+        "hyderabad",
+        "kolkata",
+        "pune",
+        "inr",
+        "rupee",
+        "nifty",
+        "banknifty",
+        "sensex",
+        "sebi",
+        "upi",
+        "phonepe",
+        "paytm",
+        "印度",
+    ),
+    "AE": ("dubai", "uae", "abu dhabi", "emirates", "sharjah", "aed", "dfsa", "sca", "الإمارات", "دبي", "أبوظبي", "迪拜", "阿联酋"),
+    "SA": ("saudi", "saudi arabia", "riyadh", "jeddah", "sar", "tasi", "tadawul", "السعودية", "الرياض", "جدة", "تداول السعودي", "沙特"),
+    "EG": ("egypt", "egyptian", "cairo", "alexandria", "egp", "egx", "instapay", "vodafone cash", "مصر", "القاهرة", "فودافون كاش", "埃及"),
+    "NG": (
+        "nigeria",
+        "nigerian",
+        "lagos",
+        "abuja",
+        "port harcourt",
+        "ngn",
+        "naira",
+        "opay",
+        "palmpay",
+        "gtbank",
+        "kuda",
+        "尼日利亚",
+    ),
+    "ZA": (
+        "south africa",
+        "south african",
+        "johannesburg",
+        "cape town",
+        "pretoria",
+        "durban",
+        "zar",
+        "rand",
+        "fsca",
+        "jse",
+        "capitec",
+        "fnb",
+        "南非",
+    ),
+    "KE": ("kenya", "kenyan", "nairobi", "mombasa", "kes", "mpesa", "m-pesa", "cma kenya", "肯尼亚"),
+    "AU": ("australia", "australian", "sydney", "melbourne", "brisbane", "aud", "asx", "asic", "payid", "澳洲", "澳大利亚"),
+    "US": ("united states", "usa", "america", "new york", "chicago", "miami", "nasdaq", "nyse", "wall street", "cftc", "nfa", "zelle", "美国", "美國", "美股"),
+    "GB": ("united kingdom", "uk", "britain", "england", "london", "manchester", "gbp", "ftse", "fca", "英国", "英國"),
+    "DE": ("germany", "german", "deutschland", "berlin", "frankfurt", "munich", "dax", "bafin", "德国", "德國"),
+    "FR": ("france", "french", "paris", "lyon", "cac40", "amf", "法国", "法國"),
+    "MX": ("mexico", "méxico", "mexican", "cdmx", "monterrey", "guadalajara", "mxn", "spei", "oxxo", "墨西哥"),
+    "CO": ("colombia", "colombian", "bogota", "bogotá", "medellin", "medellín", "cop", "nequi", "bancolombia", "哥伦比亚"),
+    "BR": ("brazil", "brazilian", "brasil", "sao paulo", "são paulo", "rio de janeiro", "brl", "bovespa", "pix", "nubank", "cvm", "巴西"),
+    "RU": ("russia", "russian", "moscow", "москва", "россия", "рф", "спб", "rub", "рубль", "сбер", "тинькофф", "цб рф", "俄罗斯", "俄羅斯"),
 }
 
-#: 跨国冲突强证据：目标国未命中但明确命中其他国家独有特征时扣分，防止马来语/英文把印尼/印度/欧美群混进来。
+#: 跨国冲突强证据：目标国未命中但明确命中其他国家独有特征时扣分，防止马来语/英文/阿语/西语把其他国家群混进来。
 REGION_CONFLICT_ANCHORS: dict[str, tuple[str, ...]] = {
-    "MY": ("malaysia", "malaysian", "kuala lumpur", "selangor", "johor", "penang", "ringgit", "klse", "马来西亚", "馬來西亞"),
-    "SG": ("singapore", "singaporean", "新加坡"),
-    "ID": ("indonesia", "indonesian", "jakarta", "surabaya", "bandung", "rupiah", "ihsg", "印尼", "印度尼西亚"),
-    "TH": ("thailand", "thai", "bangkok", "ประเทศไทย", "กรุงเทพ", "ไทยแลนด์", "泰国", "泰國"),
-    "VN": ("vietnam", "vietnamese", "việt nam", "hanoi", "saigon", "越南"),
-    "PH": ("philippines", "filipino", "pinoy", "manila", "菲律宾"),
-    "IN": ("india", "indian", "mumbai", "delhi", "nifty", "sensex", "印度"),
-    "US": ("united states", "usa", "america", "nasdaq", "nyse", "美国", "美國"),
+    "MY": ("malaysia", "malaysian", "kuala lumpur", "selangor", "johor", "penang", "ringgit", "klse", "maybank", "duitnow", "马来西亚", "馬來西亞"),
+    "SG": ("singapore", "singaporean", "paynow", "新加坡"),
+    "ID": ("indonesia", "indonesian", "jakarta", "surabaya", "bandung", "rupiah", "ihsg", "bappebti", "ojk", "印尼", "印度尼西亚"),
+    "TH": ("thailand", "thai", "bangkok", "ประเทศไทย", "กรุงเทพ", "ไทยแลนด์", "promptpay", "泰国", "泰國"),
+    "VN": ("vietnam", "vietnamese", "việt nam", "hanoi", "saigon", "vietcombank", "越南"),
+    "PH": ("philippines", "filipino", "pinoy", "manila", "gcash", "菲律宾"),
+    "IN": ("india", "indian", "mumbai", "delhi", "nifty", "banknifty", "sensex", "sebi", "upi", "印度"),
+    "US": ("united states", "usa", "america", "nasdaq", "nyse", "cftc", "美国", "美國"),
     "GB": ("united kingdom", "britain", "england", "london", "英国", "英國"),
-    "AE": ("dubai", "uae", "abu dhabi", "迪拜", "阿联酋"),
+    "AU": ("australia", "australian", "sydney", "melbourne", "asx", "澳洲", "澳大利亚"),
+    "AE": ("dubai", "uae", "abu dhabi", "الإمارات", "دبي", "迪拜", "阿联酋"),
+    "SA": ("saudi", "saudi arabia", "riyadh", "jeddah", "السعودية", "الرياض", "沙特"),
+    "EG": ("egypt", "egyptian", "cairo", "vodafone cash", "مصر", "القاهرة", "埃及"),
+    "NG": ("nigeria", "nigerian", "lagos", "abuja", "naira", "opay", "尼日利亚"),
+    "ZA": ("south africa", "south african", "johannesburg", "cape town", "fsca", "capitec", "南非"),
+    "KE": ("kenya", "kenyan", "nairobi", "m-pesa", "mpesa", "肯尼亚"),
+    "MX": ("mexico", "méxico", "cdmx", "spei", "墨西哥"),
+    "CO": ("colombia", "bogota", "bogotá", "nequi", "哥伦比亚"),
+    "BR": ("brazil", "brasil", "sao paulo", "são paulo", "bovespa", "nubank", "巴西"),
+    "RU": ("russia", "moscow", "москва", "россия", "сбер", "俄罗斯", "俄羅斯"),
 }
 
 #: 讨论意图词：群名/简介里出现这些词，才更像「讨论组」而不是频道。
@@ -285,6 +548,7 @@ INTENT_TERMS: tuple[str, ...] = (
     "คอมมูนิตี้",
     "สังคม",
     "ห้องคุย",
+    "ห้องเทรด",
     "群",
     "交流",
     "讨论",
@@ -299,6 +563,19 @@ INTENT_TERMS: tuple[str, ...] = (
     "nhóm",
     "cộng đồng",
     "thảo luận",
+    "чат",
+    "сообщество",
+    "обсуждение",
+    "группа",
+    "قروب",
+    "مجموعة",
+    "نقاش",
+    "مجتمع",
+    "دردشة",
+    "grupo",
+    "comunidad",
+    "comunidade",
+    "foro",
 )
 
 #: 明显垃圾/违规/纯广告频道化负向信号（用户自己搜索词里显式包含时除外）。
@@ -356,6 +633,14 @@ EN_COMMON_WORDS = frozenset(
     "news vip free share learn investment investing crypto stocks analysis price "
     "live global world pro team zone network".split()
 )
+ES_MARKERS = frozenset(
+    "señales senales divisas oro comunidad grupo foro inversion inversión mercado mercados "
+    "analisis análisis gratis bolsa futuros binarias latinoamerica latam".split()
+)
+PT_MARKERS = frozenset(
+    "sinais comunidade ouro mercado mercados analise análise investimentos investimento "
+    "gratuito cripto acoes ações dolar dólar brasileiro brasil".split()
+)
 
 _THAI_RE = re.compile(r"[\u0e00-\u0e7f]")
 _CJK_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff]")
@@ -364,7 +649,10 @@ _KR_HANGUL_RE = re.compile(r"[\uac00-\ud7af\u1100-\u11ff]")
 _CYRILLIC_RE = re.compile(r"[\u0400-\u04ff]")
 _ARABIC_RE = re.compile(r"[\u0600-\u06ff]")
 _VI_RE = re.compile(r"[ăâđêôơưàáảãạằắẳẵặầấẩẫậèéẻẽẹềếểễệìíỉĩịòóỏõọồốổỗộờớởỡợùúủũụừứửữựỳýỷỹỵ]", re.I)
+_ES_CHAR_RE = re.compile(r"[ñ¿¡]", re.I)
+_PT_CHAR_RE = re.compile(r"[ãõç]", re.I)
 _WORD_RE = re.compile(r"[a-z0-9]+")
+_UNICODE_WORD_RE = re.compile(r"[^\W_]+", re.UNICODE)
 
 
 # ---------------------------------------------------------------- 文本
@@ -423,7 +711,8 @@ def detect_language(text: str) -> str:
         return "vi"
 
     words = set(_WORD_RE.findall(value.casefold()))
-    if not words:
+    u_words = set(_UNICODE_WORD_RE.findall(value.casefold()))
+    if not words and not u_words:
         return "unknown"
     id_lex = len(words & INDONESIAN_LEXICAL)
     ms_lex = len(words & MALAY_LEXICAL)
@@ -431,6 +720,8 @@ def detect_language(text: str) -> str:
     ms_hits = len(words & MALAY_MARKERS)
     shared_hits = len(words & SHARED_MS_ID_STOPWORDS)
     en_stop_hits = len(words & EN_STOPWORDS)
+    es_hits = len(u_words & ES_MARKERS)
+    pt_hits = len(u_words & PT_MARKERS)
 
     if id_lex >= 1 and ms_lex == 0 and en_stop_hits == 0:
         return "id"
@@ -440,6 +731,10 @@ def detect_language(text: str) -> str:
         return "id"
     if (ms_hits + shared_hits) >= 2 and (ms_lex >= 1 or shared_hits >= 1):
         return "ms"
+    if (_PT_CHAR_RE.search(value) and pt_hits >= 1) or (pt_hits >= 2 and pt_hits > es_hits):
+        return "pt"
+    if (_ES_CHAR_RE.search(value) and es_hits >= 1) or (es_hits >= 2 and es_hits >= pt_hits):
+        return "es"
     if words & EN_STOPWORDS or words & EN_COMMON_WORDS:
         return "en"
     return "unknown"
@@ -453,43 +748,110 @@ LANGUAGE_COUNTRY_PRIOR: dict[str, str] = {
     "id": "ID",
     "tl": "PH",
     "zh": "CN",
+    "ru": "RU",
+    "ja": "JP",
+    "ko": "KR",
+    "pt": "BR",
 }
 
-#: 强地理词：国家名、国民、本地语言自称、本地交易所/城市。命中一次就足以定归属。
+#: 强地理词：国家名、国民、本地语言自称、本地银行/支付方式/监管/交易所/城市。命中一次就足以定归属。
 COUNTRY_STRONG_TERMS: dict[str, tuple[str, ...]] = {
     "VN": (
         "viet nam", "việt nam", "vietnam", "vietnamese", "người việt",
         "hà nội", "ha noi", "hồ chí minh", "ho chi minh", "sài gòn", "saigon",
+        "vietcombank", "techcombank", "zalopay",
         "越南", "chứng khoán", "thị trường việt",
     ),
     "TH": (
         "thailand", "thai", "ไทย", "ประเทศไทย", "ไทยแลนด์",
         "bangkok", "กรุงเทพ", "chiang mai", "เชียงใหม่", "phuket", "ภูเก็ต",
+        "promptpay", "kasikorn", "kbank", "bitkub",
         "泰国", "泰國", "ตลาดไทย", "หุ้นไทย",
     ),
     "MY": (
         "malaysia", "malaysian", "马来西亚", "馬來西亞", "大马",
         "kuala lumpur", "selangor", "johor", "penang", "sabah", "sarawak",
-        "bursa malaysia", "klse",
+        "bursa malaysia", "klse", "maybank", "touch n go", "duitnow",
     ),
     "ID": (
-        "indonesia", "indonesian", "indonesia", "印尼", "印度尼西亚",
-        "jakarta", "surabaya", "bandung", "ihsg",
+        "indonesia", "indonesian", "印尼", "印度尼西亚",
+        "jakarta", "surabaya", "bandung", "ihsg", "bappebti", "ojk", "bca", "mandiri", "gopay", "qris",
     ),
-    "PH": ("philippines", "filipino", "pinoy", "菲律宾", "菲律賓"),
-    "SG": ("singapore", "singaporean", "新加坡", "獅城"),
+    "PH": ("philippines", "filipino", "pinoy", "manila", "gcash", "paymaya", "菲律宾", "菲律賓"),
+    "SG": ("singapore", "singaporean", "paynow", "新加坡", "獅城"),
+    "IN": ("india", "indian", "mumbai", "delhi", "bangalore", "nifty", "banknifty", "sensex", "sebi", "upi", "phonepe", "paytm", "印度"),
+    "AE": ("dubai", "uae", "abu dhabi", "emirates", "dfsa", "الإمارات", "دبي", "أبوظبي", "迪拜", "阿联酋"),
+    "SA": ("saudi", "saudi arabia", "riyadh", "jeddah", "tadawul", "السعودية", "الرياض", "جدة", "沙特"),
+    "EG": ("egypt", "egyptian", "cairo", "instapay", "vodafone cash", "مصر", "القاهرة", "فودافون كاش", "埃及"),
+    "NG": ("nigeria", "nigerian", "lagos", "abuja", "naira", "opay", "palmpay", "gtbank", "kuda", "尼日利亚"),
+    "ZA": ("south africa", "south african", "johannesburg", "cape town", "pretoria", "fsca", "capitec", "南非"),
+    "KE": ("kenya", "kenyan", "nairobi", "m-pesa", "mpesa", "cma kenya", "肯尼亚"),
+    "MX": ("mexico", "méxico", "mexican", "cdmx", "monterrey", "spei", "oxxo", "墨西哥"),
+    "CO": ("colombia", "colombian", "bogota", "bogotá", "medellin", "medellín", "nequi", "bancolombia", "哥伦比亚"),
+    "BR": ("brazil", "brazilian", "brasil", "sao paulo", "são paulo", "bovespa", "nubank", "cvm", "巴西"),
+    "RU": ("russia", "russian", "moscow", "москва", "россия", "сбер", "тинькофф", "цб рф", "俄罗斯", "俄羅斯"),
+    "US": ("united states", "usa", "wall street", "cftc", "nfa", "zelle", "美国", "美國"),
+    "GB": ("united kingdom", "britain", "england", "london", "英国", "英國"),
+    "AU": ("australia", "australian", "sydney", "melbourne", "asx", "payid", "澳洲", "澳大利亚"),
+    "HK": ("hong kong", "hongkong", "港股", "香港", "轉數快"),
+    "TW": ("taiwan", "taipei", "kaohsiung", "台股", "台湾", "台灣"),
 }
 
-#: 弱地理词：货币、交易所代码、国家顶级域名。它们常出现在跨国外汇群里（USD/THB 这类货币对），
+#: 弱地理词：货币、交易所代码、国家顶级域名、国际常见监管简称（如 FCA/ASIC 常被离岸券商提及）。
 #: 单独命中不足以把群判成某个国家，只做加权。
 COUNTRY_WEAK_TERMS: dict[str, tuple[str, ...]] = {
     "VN": ("vnd", "hnx", "hose", ".vn"),
     "TH": ("thb", "baht", "บาท", "tfex", ".th"),
-    "MY": ("myr", "ringgit", "klse", ".my"),
-    "ID": ("idr", "rupiah", ".id"),
-    "PH": ("php", "peso", ".ph"),
-    "SG": ("sgd", "sgx", ".sg"),
+    "MY": ("myr", "ringgit", "klse", "tng", "cimb", ".my"),
+    "ID": ("idr", "rupiah", "bri", "dana", "ovo", ".id"),
+    "PH": ("php", "peso", "maya", "bdo", "bpi", ".ph"),
+    "SG": ("sgd", "sgx", "dbs", "ocbc", "mas", ".sg"),
+    "IN": ("inr", "rupee", ".in"),
+    "AE": ("aed", "sca", ".ae"),
+    "SA": ("sar", "tasi", ".sa"),
+    "EG": ("egp", "egx", ".eg"),
+    "NG": ("ngn", ".ng"),
+    "ZA": ("zar", "rand", "jse", "fnb", ".za"),
+    "KE": ("kes", ".ke"),
+    "MX": ("mxn", ".mx"),
+    "CO": ("cop", ".co"),
+    "BR": ("brl", "pix", ".br"),
+    "RU": ("rub", "рубль", "рф", ".ru"),
+    "GB": ("gbp", "ftse", "fca", ".uk"),
+    "AU": ("aud", "asic", ".au"),
+    "US": ("nasdaq", "nyse"),
+    "HK": ("hkd", "sfc", "fps", ".hk"),
+    "TW": ("twd", ".tw"),
 }
+
+#: 常见电话区号指纹（管理员联系方式 / WhatsApp 号码暴露国家）。
+PHONE_PREFIX_COUNTRIES: tuple[tuple[str, str], ...] = (
+    ("+60", "MY"),
+    ("+65", "SG"),
+    ("+62", "ID"),
+    ("+66", "TH"),
+    ("+84", "VN"),
+    ("+63", "PH"),
+    ("+91", "IN"),
+    ("+971", "AE"),
+    ("+966", "SA"),
+    ("+20", "EG"),
+    ("+234", "NG"),
+    ("+27", "ZA"),
+    ("+254", "KE"),
+    ("+52", "MX"),
+    ("+57", "CO"),
+    ("+55", "BR"),
+    ("+852", "HK"),
+    ("+886", "TW"),
+    ("+44", "GB"),
+    ("+61", "AU"),
+)
+_PHONE_PREFIX_RE = re.compile(
+    r"(?:wa\.me/|whatsapp[^\d+]{0,8}|(?<!\d)\+)(\d{2,3})[\s\-]?\d{6,11}",
+    re.I,
+)
+_PHONE_CODE_TO_COUNTRY: dict[str, str] = {prefix.lstrip("+"): code for prefix, code in PHONE_PREFIX_COUNTRIES}
 
 
 @dataclass(frozen=True)
@@ -504,10 +866,10 @@ class GeoResult:
 def detect_country(
     text: str, *, username: Optional[str] = None, language: Optional[str] = None
 ) -> GeoResult:
-    """按「强地理词 + 语言先验 + 弱地理词」判断群面向哪个国家/地区。
+    """按「强地理词/支付与监管指纹 + 电话区号 + 语言先验 + 弱地理词」判断群面向哪个国家/地区。
 
     规则刻意保守：货币对、交易所代码这类跨国词只加 1 分，不足以单独定归属；
-    泰国/越南文标题即使没有地名，也能靠语言先验落到 TH/VN。
+    泰国/越南文/俄文等标题即使没有地名，也能靠语言先验落到对应国家。
     """
 
     value = normalize_text(text)
@@ -530,6 +892,12 @@ def detect_country(
         for term in terms:
             if term not in REGION_TERMS.get(code, ()):
                 hit(code, term, 1)
+    for match in _PHONE_PREFIX_RE.finditer(value):
+        digits = match.group(1)
+        matched_code = _PHONE_CODE_TO_COUNTRY.get(digits) or _PHONE_CODE_TO_COUNTRY.get(digits[:2])
+        if matched_code:
+            scores[matched_code] = scores.get(matched_code, 0) + 3
+            evidence.setdefault(matched_code, []).append(f"tel:+{digits}")
     prior = LANGUAGE_COUNTRY_PRIOR.get(str(language or "").casefold())
     if prior:
         scores[prior] = scores.get(prior, 0) + 2
