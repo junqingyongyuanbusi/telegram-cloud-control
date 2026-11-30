@@ -11,6 +11,7 @@ from __future__ import annotations
 import csv
 import io
 import json
+from contextlib import aclosing
 import logging
 import re
 import uuid
@@ -21,7 +22,7 @@ from typing import Any, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.responses import StreamingResponse
-from sqlalchemy import func, or_, select
+from sqlalchemy import case, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_user, get_session, visible_account_ids
@@ -319,69 +320,120 @@ async def get_precise_batch(
     match_conds = [GroupSearchMatch.task_id.in_(task_ids)]
     if status_filter:
         match_conds.append(GroupSearchMatch.status == status_filter)
-    rows = list(
-        await session.scalars(
-            select(GroupSearchMatch)
-            .where(*match_conds)
-            .order_by(
-                GroupSearchMatch.relevance_score.desc(),
-                GroupSearchMatch.member_count.desc().nullslast(),
-                GroupSearchMatch.id,
-            )
-            .limit(max(limit * 3, 500))
-        )
+    status_priority_map = {"accepted": 2, "needs_review": 1, "rejected": 0}
+    status_priority = case(
+        *(
+            (GroupSearchMatch.status == status, priority)
+            for status, priority in status_priority_map.items()
+        ),
+        else_=0,
     )
+    fetch_size = max(limit * 3, 500)
+    match_rank = func.row_number().over(
+        partition_by=GroupSearchMatch.tg_chat_id,
+        order_by=(
+            status_priority.desc(),
+            GroupSearchMatch.relevance_score.desc(),
+            GroupSearchMatch.member_count.desc().nullslast(),
+            GroupSearchMatch.id,
+        ),
+    ).label("match_rank")
+    ranked_matches = (
+        select(
+            GroupSearchMatch.tg_chat_id.label("tg_chat_id"),
+            GroupSearchMatch.relevance_score.label("relevance_score"),
+            GroupSearchMatch.member_count.label("member_count"),
+            GroupSearchMatch.id.label("match_id"),
+            match_rank,
+        )
+        .where(*match_conds)
+        .subquery()
+    )
+    candidate_chat_ids = (
+        select(ranked_matches.c.tg_chat_id)
+        .where(ranked_matches.c.match_rank == 1)
+        .order_by(
+            ranked_matches.c.relevance_score.desc(),
+            ranked_matches.c.member_count.desc().nullslast(),
+            ranked_matches.c.match_id,
+        )
+        .limit(fetch_size)
+    )
+    statement = (
+        select(GroupSearchMatch)
+        .where(
+            *match_conds,
+            GroupSearchMatch.tg_chat_id.in_(candidate_chat_ids),
+        )
+        .order_by(
+            status_priority.desc(),
+            GroupSearchMatch.relevance_score.desc(),
+            GroupSearchMatch.member_count.desc().nullslast(),
+            GroupSearchMatch.id,
+        )
+        .execution_options(yield_per=fetch_size)
+    )
+
+    async def _stream_matches():
+        result = await session.stream_scalars(statement)
+        try:
+            async for row in result:
+                yield row
+        finally:
+            await result.close()
+
     by_chat: dict[int, GroupSearchMatchOut] = {}
     verified_usernames: set[str] = set()
-    for row in rows:
-        out = GroupSearchMatchOut.model_validate(row)
-        if out.username:
-            verified_usernames.add(out.username.strip().lstrip("@").casefold())
-        existing = by_chat.get(out.tg_chat_id)
-        if existing is None:
-            by_chat[out.tg_chat_id] = out
-        else:
-            existing.discovery_sources = normalize_source_list(
-                [*existing.discovery_sources, *out.discovery_sources]
-            )
-            if existing.discovery_sources:
-                existing.source = existing.discovery_sources[0]
-            existing.matched_keywords = list(
-                dict.fromkeys([*existing.matched_keywords, *out.matched_keywords])
-            )
-            for src, cnt in out.source_counts.items():
-                norm_src = normalize_search_source(src)
-                existing.source_counts[norm_src] = existing.source_counts.get(norm_src, 0) + int(cnt or 0)
-            seen_ev = {
-                (ev.get("source"), ev.get("query"), ev.get("link"))
-                for ev in existing.evidence
-                if isinstance(ev, dict)
-            }
-            for ev in out.evidence:
-                ev_key = (ev.get("source"), ev.get("query"), ev.get("link"))
-                if ev_key not in seen_ev and len(existing.evidence) < 20:
-                    seen_ev.add(ev_key)
-                    existing.evidence.append(ev)
-
-            merged_joined = bool((existing.raw or {}).get("joined") or (out.raw or {}).get("joined"))
-            new_trust, new_tier, trust_reasons = compute_source_trust(
-                existing.discovery_sources,
-                source_counts=existing.source_counts,
-                joined=merged_joined,
-            )
-            old_trust = int(existing.breakdown.get("trust") or existing.trust_bonus or 0)
-            if new_trust != old_trust:
-                delta = new_trust - old_trust
-                existing.breakdown = {**existing.breakdown, "trust": new_trust} if new_trust else {
-                    k: v for k, v in existing.breakdown.items() if k != "trust"
+    async with aclosing(_stream_matches()) as rows:
+        async for row in rows:
+            out = GroupSearchMatchOut.model_validate(row)
+            if out.username:
+                verified_usernames.add(out.username.strip().lstrip("@").casefold())
+            existing = by_chat.get(out.tg_chat_id)
+            if existing is None:
+                by_chat[out.tg_chat_id] = out
+            else:
+                existing.discovery_sources = normalize_source_list(
+                    [*existing.discovery_sources, *out.discovery_sources]
+                )
+                if existing.discovery_sources:
+                    existing.source = existing.discovery_sources[0]
+                existing.matched_keywords = list(
+                    dict.fromkeys([*existing.matched_keywords, *out.matched_keywords])
+                )
+                for src, cnt in out.source_counts.items():
+                    norm_src = normalize_search_source(src)
+                    existing.source_counts[norm_src] = existing.source_counts.get(norm_src, 0) + int(cnt or 0)
+                seen_ev = {
+                    (ev.get("source"), ev.get("query"), ev.get("link"))
+                    for ev in existing.evidence
+                    if isinstance(ev, dict)
                 }
-                existing.relevance_score = max(0, min(100, existing.relevance_score + delta))
-                existing.trust_bonus = new_trust
-            for r in trust_reasons:
-                if r not in existing.reasons:
-                    existing.reasons.append(r)
-            if new_tier == "tg_verified" or out.verification_tier == "tg_verified":
-                existing.verification_tier = "tg_verified"
+                for ev in out.evidence:
+                    ev_key = (ev.get("source"), ev.get("query"), ev.get("link"))
+                    if ev_key not in seen_ev and len(existing.evidence) < 20:
+                        seen_ev.add(ev_key)
+                        existing.evidence.append(ev)
+
+                merged_joined = bool((existing.raw or {}).get("joined") or (out.raw or {}).get("joined"))
+                new_trust, new_tier, trust_reasons = compute_source_trust(
+                    existing.discovery_sources,
+                    source_counts=existing.source_counts,
+                    joined=merged_joined,
+                )
+                old_trust = int(existing.breakdown.get("trust") or existing.trust_bonus or 0)
+                if new_trust != old_trust:
+                    delta = new_trust - old_trust
+                    existing.breakdown = {**existing.breakdown, "trust": new_trust} if new_trust else {
+                        k: v for k, v in existing.breakdown.items() if k != "trust"
+                    }
+                    existing.relevance_score = max(0, min(100, existing.relevance_score + delta))
+                    existing.trust_bonus = new_trust
+                for r in trust_reasons:
+                    if r not in existing.reasons:
+                        existing.reasons.append(r)
+                if new_tier == "tg_verified" or out.verification_tier == "tg_verified":
+                    existing.verification_tier = "tg_verified"
     deduped = sorted(
         by_chat.values(),
         key=lambda item: (item.relevance_score, item.member_count or 0),

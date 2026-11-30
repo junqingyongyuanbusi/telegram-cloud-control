@@ -74,9 +74,25 @@ class Channel:
 class _FakeScalars:
     def __init__(self, rows: list[Any]) -> None:
         self._rows = rows
+        self._index = 0
+        self.closed = False
 
     def __iter__(self):
         return iter(self._rows)
+
+    def __aiter__(self):
+        self._index = 0
+        return self
+
+    async def __anext__(self):
+        if self._index >= len(self._rows):
+            raise StopAsyncIteration
+        row = self._rows[self._index]
+        self._index += 1
+        return row
+
+    async def close(self) -> None:
+        self.closed = True
 
 
 class _FakeSession:
@@ -86,9 +102,14 @@ class _FakeSession:
         self.savepoints_exited = 0
         self.savepoints_rolled_back = 0
         self.flushed = 0
+        self.stream_calls = 0
 
     async def scalars(self, _stmt: Any) -> _FakeScalars:
         return _FakeScalars([])
+
+    async def stream_scalars(self, stmt: Any) -> _FakeScalars:
+        self.stream_calls += 1
+        return await self.scalars(stmt)
 
     async def scalar(self, _stmt: Any) -> None:
         return None
@@ -1338,6 +1359,7 @@ async def test_batch_merge_and_hydration() -> None:
     batch_id = uuid.uuid4()
     t1_id = uuid.uuid4()
     t2_id = uuid.uuid4()
+    accepted_profile_id = uuid.uuid4()
     tasks = [
         SimpleNamespace(
             id=t1_id,
@@ -1389,7 +1411,7 @@ async def test_batch_merge_and_hydration() -> None:
         SimpleNamespace(
             id=uuid.uuid4(),
             task_id=t2_id,
-            profile_id=None,
+            profile_id=accepted_profile_id,
             tg_chat_id=9001,
             title="Forex Thailand Group",
             username="already_ok",
@@ -1403,9 +1425,10 @@ async def test_batch_merge_and_hydration() -> None:
             language="en",
             country="TH",
             topic="forex",
-            status="needs_review",
+            status="accepted",
             reasons=["群内消息命中关键词"],
             raw={
+                "activity": {"messages_7d": 12},
                 "source_counts": {"message_search": 2, "linked_chat": 1},
                 "evidence": [{"source": "linked_chat", "seed_chat_id": 12}],
                 "verification_tier": "tg_verified",
@@ -1421,20 +1444,219 @@ async def test_batch_merge_and_hydration() -> None:
             if "FROM tasks" in text:
                 return _FakeScalars(tasks)
             if "FROM group_search_matches" in text:
-                return _FakeScalars(rows)
+                status_priority = {"accepted": 2, "needs_review": 1, "rejected": 0}
+                ordered_rows = sorted(
+                    rows,
+                    key=lambda row: (
+                        status_priority.get(row.status, 0),
+                        row.relevance_score,
+                        row.member_count or 0,
+                    ),
+                    reverse=True,
+                )
+                return _FakeScalars(ordered_rows)
             return _FakeScalars([])
 
     admin = SimpleNamespace(id=uuid.uuid4(), role="admin", is_superuser=True)
     batch_out = await get_precise_batch(batch_id, status_filter=None, limit=300, session=_BatchSession(), user=admin)
     assert len(batch_out.matches) == 1
     m = batch_out.matches[0]
-    assert m.discovery_sources == ["contacts_search", "global_message_search", "linked_chat"]
+    assert m.status == "accepted"
+    assert m.profile_id == accepted_profile_id
+    assert m.raw["activity"] == {"messages_7d": 12}
+    assert m.discovery_sources == ["global_message_search", "linked_chat", "contacts_search"]
     assert m.trust_bonus == 8 and m.breakdown.get("trust") == 8
-    assert m.relevance_score == 63, m
+    assert m.relevance_score == 55, m
     assert len(batch_out.unverified_candidates) == 1
     assert batch_out.unverified_candidates[0]["value"] == "still_pending"
     assert batch_out.source_stats["verified_total"] == 1
     assert batch_out.source_stats["unverified_pending"] == 1
+
+
+async def test_batch_merge_streams_past_duplicate_rows() -> None:
+    batch_id = uuid.uuid4()
+    task_id = uuid.uuid4()
+    task = SimpleNamespace(
+        id=task_id,
+        account_id=uuid.uuid4(),
+        type=TaskType.search_groups,
+        status=TaskStatus.completed,
+        payload={"batch_id": str(batch_id)},
+        result={"source_stats": {}, "pending_candidates": [], "ai_notes": []},
+    )
+
+    def _match(tg_chat_id: int, status: str, score: int) -> SimpleNamespace:
+        return SimpleNamespace(
+            id=uuid.uuid4(),
+            task_id=task_id,
+            profile_id=None,
+            tg_chat_id=tg_chat_id,
+            title=f"Group {tg_chat_id}",
+            username=f"group{tg_chat_id}",
+            member_count=100,
+            source="contacts",
+            query="forex",
+            relevance_score=score,
+            breakdown={},
+            matched_keywords=[],
+            discovery_sources=["contacts"],
+            language="en",
+            country="TH",
+            topic="forex",
+            status=status,
+            reasons=[],
+            raw={"source_counts": {"contacts": 1}},
+            created_at=None,
+        )
+
+    duplicate_rows = [_match(9100, "accepted", 40) for _ in range(500)]
+    tail_row = _match(9101, "needs_review", 99)
+    extra_rows = [_match(9200 + index, "accepted", 1) for index in range(501)]
+    stream_rows = [*duplicate_rows, tail_row, *extra_rows]
+
+    class _StreamBatchSession(_FakeSession):
+        def __init__(self) -> None:
+            super().__init__()
+            self.match_calls = 0
+            self.match_statement = ""
+            self.match_yield_per = None
+            self.match_limit = None
+            self.query_status = None
+            self.candidate_ids: set[int] = set()
+            self.stream_result: Optional[_FakeScalars] = None
+
+        async def scalars(self, stmt: Any) -> _FakeScalars:
+            text = str(stmt)
+            if "FROM tasks" in text:
+                return _FakeScalars([task])
+            if "FROM group_search_matches" in text:
+                self.match_calls += 1
+                self.match_statement = text
+                self.match_yield_per = stmt.get_execution_options().get("yield_per")
+                params = stmt.compile().params
+                status_values = [
+                    value
+                    for value in params.values()
+                    if isinstance(value, str) and value in {"accepted", "needs_review", "rejected"}
+                ]
+                status_priority = {"accepted": 2, "needs_review": 1, "rejected": 0}
+                self.query_status = (
+                    status_values[0]
+                    if len(status_values) > 1 and status_values[0] == status_values[1]
+                    else None
+                )
+                numeric_params = [
+                    value
+                    for key, value in params.items()
+                    if key.startswith("param_") and isinstance(value, int)
+                ]
+                self.match_limit = max(numeric_params)
+                query_rows = [
+                    row for row in stream_rows
+                    if self.query_status is None or row.status == self.query_status
+                ]
+                winners: dict[int, SimpleNamespace] = {}
+                for row in query_rows:
+                    current = winners.get(row.tg_chat_id)
+                    row_key = (status_priority.get(row.status, 0), row.relevance_score, row.member_count or 0)
+                    current_key = (
+                        status_priority.get(current.status, 0),
+                        current.relevance_score,
+                        current.member_count or 0,
+                    ) if current else None
+                    if current is None or row_key > current_key:
+                        winners[row.tg_chat_id] = row
+                self.candidate_ids = {
+                    row.tg_chat_id
+                    for row in sorted(
+                        winners.values(),
+                        key=lambda row: (row.relevance_score, row.member_count or 0),
+                        reverse=True,
+                    )[: self.match_limit]
+                }
+                ordered_rows = [row for row in query_rows if row.tg_chat_id in self.candidate_ids]
+                ordered_rows.sort(
+                    key=lambda row: (
+                        status_priority.get(row.status, 0),
+                        row.relevance_score,
+                        row.member_count or 0,
+                    ),
+                    reverse=True,
+                )
+                self.stream_result = _FakeScalars(ordered_rows)
+                return self.stream_result
+            return _FakeScalars([])
+
+    admin = SimpleNamespace(id=uuid.uuid4(), role="admin", is_superuser=True)
+    session = _StreamBatchSession()
+    batch_out = await get_precise_batch(batch_id, status_filter=None, limit=2, session=session, user=admin)
+    matches = {match.tg_chat_id: match for match in batch_out.matches}
+
+    assert session.match_calls == 1
+    assert session.stream_calls == 1
+    assert session.match_yield_per == 500
+    assert session.stream_result is not None and session.stream_result.closed
+    assert len(session.candidate_ids) == 500
+    assert 9700 not in session.candidate_ids
+    assert "CASE" in session.match_statement
+    assert "PARTITION BY" in session.match_statement
+    assert "match_rank" in session.match_statement
+    assert "LIMIT" in session.match_statement
+    assert "OFFSET" not in session.match_statement
+    assert set(matches) == {9100, 9101}
+    assert matches[9100].status == "accepted"
+    assert matches[9101].status == "needs_review"
+
+    filtered_session = _StreamBatchSession()
+    filtered_out = await get_precise_batch(
+        batch_id,
+        status_filter="accepted",
+        limit=2,
+        session=filtered_session,
+        user=admin,
+    )
+    assert filtered_session.match_statement.count("group_search_matches.status =") >= 2
+    assert filtered_out.matches
+    assert all(match.status == "accepted" for match in filtered_out.matches)
+
+    class _FailingScalars(_FakeScalars):
+        async def __anext__(self):
+            raise RuntimeError("stream failed")
+
+    class _ErrorBatchSession(_StreamBatchSession):
+        async def stream_scalars(self, stmt: Any) -> _FakeScalars:
+            self.stream_calls += 1
+            self.match_statement = str(stmt)
+            self.stream_result = _FailingScalars([])
+            return self.stream_result
+
+    error_session = _ErrorBatchSession()
+    try:
+        await get_precise_batch(batch_id, status_filter=None, limit=2, session=error_session, user=admin)
+    except RuntimeError as exc:
+        assert str(exc) == "stream failed"
+    else:
+        raise AssertionError("stream failure was swallowed")
+    assert error_session.stream_result is not None and error_session.stream_result.closed
+
+    bad_row = _match(9300, "accepted", 10)
+    bad_row.raw = {"source_counts": {"contacts": "invalid"}}
+
+    class _HydrationErrorSession(_StreamBatchSession):
+        async def stream_scalars(self, stmt: Any) -> _FakeScalars:
+            self.stream_calls += 1
+            self.match_statement = str(stmt)
+            self.stream_result = _FakeScalars([bad_row])
+            return self.stream_result
+
+    hydration_session = _HydrationErrorSession()
+    try:
+        await get_precise_batch(batch_id, status_filter=None, limit=2, session=hydration_session, user=admin)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("invalid row did not fail hydration")
+    assert hydration_session.stream_result is not None and hydration_session.stream_result.closed
 
 
 async def test_funnel_rpc_reserve_and_new_group_priority() -> None:
@@ -1611,6 +1833,7 @@ async def _run_all() -> None:
     await test_funnel_rpc_reserve_and_new_group_priority()
     await test_fallback_threshold_without_region_or_language()
     await test_batch_merge_and_hydration()
+    await test_batch_merge_streams_past_duplicate_rows()
     print("group_precise_pipeline_check: ok")
 
 
