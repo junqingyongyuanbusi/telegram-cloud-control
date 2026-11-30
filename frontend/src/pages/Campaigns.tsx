@@ -170,7 +170,7 @@ function ScopeFields({ value, onChange }: { value: ScopeState; onChange: (next: 
 }
 
 /** 可选素材选择：把素材库里的图片/视频/文档配在文本一起发（批量私信 / 群发共用） */
-function MaterialPickField({ value, onChange }: { value?: string | null; onChange?: (next: string | null) => void }) {
+function MaterialPickField() {
   const { t, i18n } = useTranslation('campaigns');
   const materials = useAsyncData(() => materialApi.list({ page: 1, page_size: 100 }), [], { immediate: false });
   useEffect(() => {
@@ -180,6 +180,9 @@ function MaterialPickField({ value, onChange }: { value?: string | null; onChang
   const en = isEnglish(i18n.language);
   return (
     <Form.Item
+      // 必须由 Form.Item 注册字段：onFinish 的 values 只包含已注册字段，
+      // 之前 setFieldValue 只写 store 不进 values，素材模式提交时永远判成"没选素材"。
+      name="material_id"
       label={t('materialPick.label')}
       className="tg-pm-material"
       tooltip={t('materialPick.tooltip')}
@@ -189,9 +192,7 @@ function MaterialPickField({ value, onChange }: { value?: string | null; onChang
         // 宽度交给卡片（原先写死 320，比 span3 卡片的内容区还宽，会撑破边框）
         style={{ width: '100%' }}
         placeholder={t('materialPick.placeholder')}
-        value={value ?? undefined}
         loading={materials.loading}
-        onChange={(next) => onChange?.(next ?? null)}
         options={(materials.data?.items ?? []).map((item) => {
           const kindLabel = en
             ? t(`materialKind.${item.kind}`, { defaultValue: item.kind_label || item.kind })
@@ -980,14 +981,7 @@ function JoinAndSendTab({ initialTargets = [] }: { initialTargets?: string[] }) 
                   </Form.Item>
                 ) : (
                   <>
-                    <Form.Item noStyle shouldUpdate={(prev, next) => prev.material_id !== next.material_id}>
-                      {({ getFieldValue, setFieldValue }) => (
-                        <MaterialPickField
-                          value={getFieldValue('material_id')}
-                          onChange={(next) => setFieldValue('material_id', next)}
-                        />
-                      )}
-                    </Form.Item>
+                    <MaterialPickField />
                     <Form.Item label={t('campaigns:joinAndSend.captionLabel')} name="text">
                       <Input.TextArea autoSize={{ minRows: 2, maxRows: 5 }} />
                     </Form.Item>
@@ -1881,14 +1875,7 @@ export default function Campaigns() {
           <Form.Item label={t('bulkPm.textsLabel')} name="texts">
             <Input.TextArea placeholder={t('bulkPm.textsPlaceholder')} autoSize={{ minRows: 3, maxRows: 6 }} style={{ maxWidth: '100%' }} />
           </Form.Item>
-          <Form.Item noStyle shouldUpdate={(prev, next) => prev.material_id !== next.material_id}>
-            {({ getFieldValue, setFieldValue }) => (
-              <MaterialPickField
-                value={getFieldValue('material_id')}
-                onChange={(next) => setFieldValue('material_id', next)}
-              />
-            )}
-          </Form.Item>
+          <MaterialPickField />
           {/* 节奏与配额：什么时候发、发多快、一天发多少 */}
           <div className="tg-form-group-title">{t('bulkPm.groupRhythm')}</div>
           <RhythmPresets />
