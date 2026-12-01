@@ -34,9 +34,14 @@ from app.core.batches import is_batch_cancelled
 
 
 def _message_link(entity: Any, sent: Any) -> str:
-    """消息直链：公开群用用户名；私有超级群用 t.me/c/…（仅群成员可打开）。"""
+    """消息直链：公开群用用户名；私有超级群用 t.me/c/…（仅群成员可打开）。
+
+    私聊（User）没有可分享的消息直链，t.me/用户名/消息号 只对公开频道和群有效。
+    """
     message_id = int(getattr(sent, "id", 0) or 0)
     if not message_id:
+        return ""
+    if isinstance(entity, tl_types.User):
         return ""
     username = str(getattr(entity, "username", "") or "").strip()
     if username:
@@ -62,6 +67,7 @@ from app.models import (
     TgAccount,
 )
 from app.services.ai import ai_service
+from app.services import feishu_bitable
 from app.services.inbound import publish_message, upsert_dialog
 from app.services.throttle import action_cost, allow_action, note_flood, record_action
 from app.worker.handlers import MessageData, persist_message
@@ -678,6 +684,8 @@ class CampaignTasksMixin:
         caption = naturalize(material.text, rng) if (material.text and payload.get("naturalize")) else (material.text or "")
         sent = failed = 0
         failures: list[dict] = []
+        # 每个目标一条结果（含消息直链），批次进度展开就能看到逐目标链接
+        results: list[dict] = []
         # 逐个目标「解析 / 补群 → 发送」：单个目标打不开不再连坐整条任务
         for index, raw in enumerate(raw_targets):
             joined_now = False
@@ -697,7 +705,7 @@ class CampaignTasksMixin:
                     body = str(material.text or "").strip()
                     if not body:
                         raise TaskFailure("文字素材内容为空", retryable=False)
-                    await self._campaign_send_one(session, task, account, client, entity, body)
+                    sent_msg = await self._campaign_send_one(session, task, account, client, entity, body)
                 else:
                     path = self._material_path(material)
                     kwargs = {"caption": caption or None}
@@ -713,13 +721,28 @@ class CampaignTasksMixin:
                         sent_msg,
                     )
                 sent += 1
+                link = _message_link(entity, sent_msg)
+                # 飞书回传只认「有直链的成功发送」；未配置或写入失败都只记日志，继续发
+                pushed = (
+                    await feishu_bitable.push_material_sent(
+                        link=link,
+                        sent_at=getattr(sent_msg, "date", None),
+                        trace=str(material.name or "").strip() or f"#{str(material.id)[:8]}",
+                    )
+                    if link
+                    else False
+                )
+                results.append({"target": raw, "sent": True, "link": link, "feishu": pushed})
                 await self._report_progress(
                     session, task, stage="sending",
                     detail=f"已发 {sent}/{len(raw_targets)}", sent=sent, total=len(raw_targets),
+                    results=results[-50:],
                 )
             except Exception as exc:  # noqa: BLE001
                 failed += 1
-                failures.append({"target": raw, "error": describe_exception(exc)})
+                error = describe_exception(exc)
+                failures.append({"target": raw, "error": error})
+                results.append({"target": raw, "sent": False, "error": error})
                 await self._note_account_status(session, account, exc)
                 await self._mark_target_unreachable(session, account, raw, entity, exc)
             if index < len(raw_targets) - 1:
@@ -736,6 +759,7 @@ class CampaignTasksMixin:
             "kind": material.kind.value,
             "sent": sent,
             "failed": failed,
+            "results": results[:100],
             "failures": failures[:20],
         }
 

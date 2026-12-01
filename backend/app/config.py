@@ -108,6 +108,19 @@ class Settings(BaseSettings):
     # 拟人发言每次向 AI 要的近邻消息条数
     campaign_persona_context_messages: int = 10
 
+    # ---------- 飞书多维表格回传 ----------
+    # 素材群发成功后把消息直链写进表格；凭据为空时整个功能静默关闭
+    feishu_app_id: str = ""
+    feishu_app_secret: str = ""
+    # wiki 链接 /wiki/<token>?table=<table_id> 里的两个 token
+    feishu_bitable_wiki_token: str = ""
+    feishu_bitable_table_id: str = ""
+    feishu_bitable_enabled: bool = True
+    # 列名沿用表格里的表头；改表格列名时同步改这里
+    feishu_field_time: str = "时间"
+    feishu_field_trace: str = "追参编号"
+    feishu_field_link: str = "发送链接"
+
     # ---------- 账号矩阵：节流与防封 ----------
     # 号龄养号阶梯之外的全局上限（阶梯见 services/throttle.py 的 WARMUP_LADDER）
     throttle_daily_default: int = 200
