@@ -114,6 +114,7 @@ class Settings(BaseSettings):
     feishu_app_secret: str = ""
     # wiki 链接 /wiki/<token>?table=<table_id> 里的两个 token
     feishu_bitable_wiki_token: str = ""
+    feishu_bitable_app_token: str = ""
     feishu_bitable_table_id: str = ""
     feishu_bitable_enabled: bool = True
     # 列名沿用表格里的表头；改表格列名时同步改这里

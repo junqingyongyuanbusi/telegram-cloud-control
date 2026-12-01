@@ -65,7 +65,10 @@ async def tenant_token(client: httpx.AsyncClient) -> str:
 
 
 async def app_token(client: httpx.AsyncClient, token: str) -> str:
-    """wiki 节点 token → 多维表格 app_token。"""
+    """取多维表格 app_token。给了 base 链接的 token 就直接用，否则从 wiki 节点解析。"""
+    direct = settings.feishu_bitable_app_token.strip()
+    if direct:
+        return direct
     wiki = settings.feishu_bitable_wiki_token.strip()
     if wiki in _app_token_cache:
         return _app_token_cache[wiki]
@@ -103,6 +106,18 @@ async def field_types(client: httpx.AsyncClient, token: str, app_token_value: st
     return types
 
 
+def _field_name(types: dict[str, int], wanted: str) -> str:
+    """配置的列名在飞书里常带后缀（如「时间 - Date」），按前半段再匹配一次。"""
+    if not wanted:
+        return ""
+    if wanted in types:
+        return wanted
+    for name in types:
+        if name.split(" - ")[0].strip() == wanted:
+            return name
+    return wanted
+
+
 def record_fields(
     *, link: str, sent_at: Optional[datetime], trace: str, types: Optional[dict[str, int]] = None
 ) -> dict[str, Any]:
@@ -115,16 +130,16 @@ def record_fields(
 
     values: dict[str, Any] = {}
 
-    time_name = settings.feishu_field_time
+    time_name = _field_name(types, settings.feishu_field_time)
     if time_name:
         kind = types.get(time_name)
         values[time_name] = millis if kind in (None, 5) else moment.isoformat()
 
-    trace_name = settings.feishu_field_trace
+    trace_name = _field_name(types, settings.feishu_field_trace)
     if trace_name:
         values[trace_name] = trace
 
-    link_name = settings.feishu_field_link
+    link_name = _field_name(types, settings.feishu_field_link)
     if link_name and link:
         kind = types.get(link_name)
         values[link_name] = link if kind in (1, 2) else {"link": link, "text": link}
