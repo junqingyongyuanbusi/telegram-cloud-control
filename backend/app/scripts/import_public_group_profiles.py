@@ -10,6 +10,8 @@
 
 输入是 JSON：``{"rows": [...]}``，每行至少含 ``username``；可选
 ``country`` / ``country_source`` / ``language`` / ``topic`` 和证据字段。
+``language`` 只作为研究结论存档（写进 ``raw.research_language``），实际入库的语言
+按群名/简介重新判定，避免把「地区是越南」误当成「语言是越南语」。
 """
 
 from __future__ import annotations
@@ -43,6 +45,7 @@ from app.core.leases import release_leases
 from app.db import SessionFactory
 from app.models import AccountStatus, GroupProfile, Lease, TgAccount
 from app.services.group_intel import profile_fields_from_entity, upsert_profile
+from app.services.group_precision import detect_language
 from app.worker.telethon_account import (
     connection_class_for,
     snapshot_from_row,
@@ -173,6 +176,8 @@ async def _resolve(client: TelegramClient, username: str, max_flood_wait: int) -
 
 def _payload(row: dict[str, Any], entity: Any, account_id: Any, now: datetime) -> dict[str, Any]:
     fields = profile_fields_from_entity(entity)
+    # 研究清单的 language 是按地区推的；按群自身名称/简介重判，地区信息仍留在 country。
+    language = detect_language(f"{fields.get('title', '')}\n{fields.get('about', '')}")
     return {
         "account_id": account_id,
         "tg_chat_id": int(getattr(entity, "id", 0) or 0),
@@ -182,13 +187,14 @@ def _payload(row: dict[str, Any], entity: Any, account_id: Any, now: datetime) -
         "last_verified_at": now,
         "country": row.get("country") or None,
         "country_source": row.get("country_source") or None,
-        "language": row.get("language") or None,
+        "language": language,
         "topic": row.get("topic") or None,
         "is_public": True,
         "discovery_sources": ["public_directory_research"],
         "matched_keywords": [],
         "raw": {
             "import_batch": "vn100_public_research",
+            "research_language": row.get("language") or None,
             "evidence": {
                 "region": row.get("region"),
                 "topic": row.get("topic_evidence"),
