@@ -4,7 +4,7 @@
  * 结构约定：
  * - `NavGroup` 是一级分组（总览 / 账号 / 消息 / 运营），分组标题可折叠；
  * - `NavItem` 可以是叶子（有 path，点击跳转），也可以带 `children`（点击只展开子菜单）；
- * - 触达中心是唯一的三级菜单：分组「运营」→ 触达中心 → 素材库 / 群发 / 素材群发 / 加群 / 批次进度，
+ * - 触达中心是唯一的三级菜单：分组「运营」→ 触达中心 → 素材库 / 素材群发 / 加群群发 / 批次进度，
  *   每个子项是独立路由 `/campaigns/<section>`，页面内不再堆 Tab。
  *
  * 兼容导出：`NAV_ITEMS` 是全部叶子（全局搜索、全局搜索的结果列表用它）。
@@ -25,6 +25,7 @@ import {
   ProfileOutlined,
   RocketOutlined,
   ScheduleOutlined,
+  SendOutlined,
   TeamOutlined,
   UserOutlined,
 } from '@ant-design/icons';
@@ -55,9 +56,10 @@ export interface NavGroup {
   items: NavItem[];
 }
 
-/** 触达中心当前开放的 3 个子页面（三级菜单，独立路由）
- *  「加群群发」合并了原来的 群发 / 素材群发 / 加群：一个号一条任务，逐群加群并当场发内容。
- *  批量私信 / 退群 / 强拉进群 / 批量改资料 / 吵群 / 拟人发言 与旧的三个入口已下线：
+/** 触达中心当前开放的 4 个子页面（三级菜单，独立路由）
+ *  「加群群发」是一个号一条任务，逐群加群并当场发内容；「素材群发」是把一条素材直接发到
+ *  已有的多个群，支持按名称成组轮发和按天定时，两条链路互不替代。
+ *  批量私信 / 退群 / 强拉进群 / 批量改资料 / 吵群 / 拟人发言 已下线：
  *  这里不列、Campaigns 页的 sections 也不渲染，旧地址会重定向到素材库。 */
 export const CAMPAIGN_CHILDREN: NavItem[] = [
   {
@@ -67,6 +69,14 @@ export const CAMPAIGN_CHILDREN: NavItem[] = [
     icon: <FolderOutlined />,
     description: '文字与媒体素材，批量动作共用',
     descriptionKey: 'nav.items.campaignsMaterialsDesc',
+  },
+  {
+    path: '/campaigns/material-send',
+    label: '素材群发',
+    labelKey: 'nav.items.campaignsMaterialSend',
+    icon: <SendOutlined />,
+    description: '一条素材发多个群，可按名称成组轮发、按天定时',
+    descriptionKey: 'nav.items.campaignsMaterialSendDesc',
   },
   {
     path: '/campaigns/join-send',

@@ -4,6 +4,14 @@
 按计划里存的 payload **复用对应端点的提交逻辑**（校验、解析账号范围、一号一任务、
 错峰入队全都不重写一遍），跑完把计划顺延到下一次。
 
+两种节奏：
+- `interval`：跑完顺延 `interval_minutes`；
+- `daily`：每次取严格晚于当前时间的下一个 `daily_time`（本机时区），例如每天 10:00。
+  API 停机几天后恢复只补跑一次，然后回到定点网格；`total_runs` 跑满后自动停用。
+
+素材群发若只给了 `material_name`，在展开任务之前先选一条（`services/material_pick.py`）：
+同一计划按 `scheduled_runs` 稳定轮发，同一次执行里所有账号发同一条内容。
+
 时间窗（send_window）交给任务侧的 `_gate_send_window` 继续兜底：
 计划照常提交，不在窗口内的任务会自己顺延到窗口开始，不会白挨一次 PeerFlood。
 """
@@ -31,7 +39,54 @@ def _now() -> datetime:
     return datetime.now(tz=timezone.utc)
 
 
-async def _dispatch(session, schedule: CampaignSchedule) -> int:
+def next_daily_run(now: datetime, daily_time: str) -> datetime:
+    """下一个「本机时区 HH:MM」，严格晚于 now，返回 UTC。
+
+    与 Worker 时间窗一样按本机时区解释；部署到 UTC 容器时需显式设置 TZ。
+    """
+    hour_text, _, minute_text = (daily_time or "").strip().partition(":")
+    try:
+        hour, minute = int(hour_text), int(minute_text)
+    except ValueError as exc:
+        raise ValueError(f"daily_time 不是合法的 HH:MM：{daily_time!r}") from exc
+    if not (0 <= hour <= 23 and 0 <= minute <= 59):
+        raise ValueError(f"daily_time 不是合法的 HH:MM：{daily_time!r}")
+
+    local_tz = datetime.now().astimezone().tzinfo
+    local_now = now.astimezone(local_tz)
+    candidate = local_now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    if candidate <= local_now:
+        candidate += timedelta(days=1)
+    return candidate.astimezone(timezone.utc)
+
+
+def next_run_for(schedule: CampaignSchedule, now: datetime) -> datetime:
+    """按计划节奏算下一次执行时间；daily 配置损坏时退回间隔模式，别把调度循环拖死。"""
+    if str(getattr(schedule, "repeat_kind", "interval") or "interval") == "daily":
+        try:
+            return next_daily_run(now, str(getattr(schedule, "daily_time", "") or ""))
+        except ValueError:
+            logger.warning(
+                "计划 %s 的 daily_time 不合法，退回间隔模式：%r", schedule.id, schedule.daily_time
+            )
+    return now + timedelta(minutes=max(1, int(schedule.interval_minutes or 30)))
+
+
+def initial_next_run(
+    now: datetime,
+    *,
+    repeat_kind: str,
+    daily_time: str,
+    start_in_minutes: int,
+) -> datetime:
+    """建计划时的首次执行时间：daily 取 start 之后最近一个定点，interval 保持旧的 start 语义。"""
+    base = now + timedelta(minutes=max(0, int(start_in_minutes or 0)))
+    if repeat_kind == "daily":
+        return next_daily_run(base, daily_time)
+    return base
+
+
+async def _dispatch(session, schedule: CampaignSchedule, *, manual: bool = False) -> int:
     """按计划 payload 调对应端点的提交函数，返回入队任务数。"""
     # 延迟导入：routers 那边会 import services，顶层 import 会成环
     from app.api.routers.campaigns import (
@@ -65,34 +120,56 @@ async def _dispatch(session, schedule: CampaignSchedule) -> int:
         for key, value in dict(schedule.payload or {}).items()
         if key not in {"batch_id", "account_index", "account_count"}
     }
+    # 同名素材池：先选一条再走端点，保证同一次执行里所有账号发同一条内容。
+    # 自动执行按 scheduled_runs 稳定轮发；手动「立即执行」随机，不占轮发序号。
+    if schedule.action == "material_send" and raw.get("material_name") and not raw.get("material_id"):
+        from app.services.material_pick import resolve_material
+
+        picked = await resolve_material(
+            session,
+            material_name=str(raw.get("material_name")),
+            seed=None if manual else str(schedule.id),
+            occurrence=0 if manual else int(schedule.scheduled_runs or 0),
+        )
+        raw["material_id"] = str(picked.id)
+        raw.pop("material_name", None)
+
     request = request_cls(**raw)
     result = await endpoint(request, session=session, user=user)
     return len(result.task_ids or [])
 
 
-async def fire_schedule(session, schedule: CampaignSchedule) -> None:
-    """跑一条计划，并把它顺延到下一次（提交无论成败都顺延，免得卡在原地空转）。
+async def fire_schedule(session, schedule: CampaignSchedule, *, manual: bool = False) -> None:
+    """跑一条计划，并按节奏顺延（提交无论成败都顺延，免得卡在原地空转）。
 
-    页面上的「立即执行」也走这个入口：跑一次、计数 +1、按间隔顺延。
+    自动执行会累加 `scheduled_runs`，跑满 `total_runs` 后自动停用；
+    页面上的「立即执行」传 `manual=True`：只加 `run_count`，不改下次执行时间。
     """
     now = _now()
     try:
-        count = await _dispatch(session, schedule)
+        count = await _dispatch(session, schedule, manual=manual)
         schedule.last_error = ""
         logger.info(
-            "定时计划已提交 schedule=%s action=%s 入队=%s",
+            "定时计划已提交 schedule=%s action=%s 入队=%s manual=%s",
             schedule.id,
             schedule.action,
             count,
+            manual,
         )
     except Exception as exc:  # noqa: BLE001 - 单条计划失败不影响其它计划
         schedule.last_error = f"{type(exc).__name__}: {exc}"[:255]
         logger.warning("定时计划提交失败 schedule=%s: %s", schedule.id, exc)
-    finally:
-        schedule.last_run_at = now
-        schedule.run_count = (schedule.run_count or 0) + 1
-        schedule.next_run_at = now + timedelta(minutes=max(1, int(schedule.interval_minutes or 30)))
-        await session.commit()
+
+    schedule.last_run_at = now
+    schedule.run_count = (schedule.run_count or 0) + 1
+    if not manual:
+        schedule.scheduled_runs = (schedule.scheduled_runs or 0) + 1
+        schedule.next_run_at = next_run_for(schedule, now)
+        total = int(schedule.total_runs or 0)
+        if total > 0 and schedule.scheduled_runs >= total:
+            schedule.enabled = False
+            logger.info("定时计划已跑满 %s 次，自动停止 schedule=%s", total, schedule.id)
+    await session.commit()
 
 
 async def run_due() -> int:

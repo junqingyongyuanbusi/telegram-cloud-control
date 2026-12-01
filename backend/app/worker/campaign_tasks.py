@@ -27,7 +27,7 @@ from telethon.errors import (
     InviteRequestSentError,
 )
 from telethon.tl import types as tl_types
-from sqlalchemy import Integer, func, select
+from sqlalchemy import Integer, func, select, update
 
 from app.config import settings
 from app.core.batches import is_batch_cancelled
@@ -49,6 +49,7 @@ def _message_link(entity: Any, sent: Any) -> str:
 from app.models import (
     ACCOUNT_STATUS_LABELS,
     AccountStatus,
+    Dialog,
     DialogChannel,
     DialogKind,
     MATERIAL_KIND_LABELS,
@@ -303,6 +304,74 @@ class CampaignTasksMixin:
             raise TaskFailure(
                 f"成员打不开（{value}）：{describe_exception(exc)}", retryable=is_network_error(exc)
             ) from exc
+
+    async def _resolve_send_target(
+        self, session: Any, task: Task, account: Optional[TgAccount], client: Any, raw: str
+    ) -> Any:
+        """素材群发的单个目标：数字 id 按群/频道纠正（群常常没有用户名），其余按用户名/手机号/用户 id。
+
+        目标列表把群和私信人混在一起后，分流放在这里，调用方不再按字段挑解析器。
+        """
+        value = str(raw).strip()
+        # 群/频道的 chat_id 都是负数（-100…）；正数当用户 id，保持合并前 targets 的老语义
+        if value.startswith("-") and value[1:].isdigit():
+            return await self._resolve_group_entity(session, task, {"target_group": value}, client)
+        return await self._resolve_member_entity(client, value, session=session, account=account)
+
+    async def _verify_after_join(self, client: Any, chat: Any, *, auto_verify: bool, timeout: float) -> None:
+        """补加群后过入群验证：验证没过就不发，避免发出去也是白发。验证器自身故障不拖垮发送。"""
+        if not auto_verify or chat is None:
+            return
+        try:
+            outcome = await GroupVerifier(client).handle(chat, timeout=timeout)
+        except BaseException:  # noqa: BLE001 - 验证器故障按「未触发验证」处理
+            return
+        if outcome.get("attempted") and not outcome.get("passed"):
+            raise TaskFailure("入群验证未通过，已跳过发送", retryable=False)
+
+    async def _material_target_entity(
+        self,
+        session: Any,
+        task: Task,
+        account: TgAccount,
+        client: Any,
+        raw: str,
+        *,
+        ensure_membership: bool,
+        auto_verify: bool,
+        verify_timeout: float,
+    ) -> tuple[Any, bool]:
+        """素材群发的单个目标 → (会话实体, 这次是否新加了群)。
+
+        没开补群时按原样解析；开了以后，邀请链接先加群（已在群里自动跳过），
+        @公开群解析成频道后再补一次加群。数字群 ID 和私信目标没有加入途径，仍按原样发送。
+        """
+        if ensure_membership and _invite_hash_of(raw):
+            chat, _via, already = await self._join_target_for_pipeline(client, raw)
+            if chat is None:
+                chat = await resolve_chat_entity(client, raw, session=session)
+            if not already:
+                await self._throttle_record(account, task)
+                await self._remember_joined_chat(session, account, client, chat, raw)
+                await self._verify_after_join(client, chat, auto_verify=auto_verify, timeout=verify_timeout)
+            return chat, not already
+
+        entity = await self._resolve_send_target(session, task, account, client, raw)
+        public_name = raw.strip().startswith("@") or "t.me/" in raw
+        if ensure_membership and public_name and isinstance(entity, tl_types.Channel):
+            try:
+                chat, _via, already = await self._join_target_for_pipeline(client, raw)
+            except TaskFailure:
+                # @username 是用户账号或解析不到群：这是私信目标，按原样发
+                return entity, False
+            if chat is None:
+                chat = entity
+            if not already:
+                await self._throttle_record(account, task)
+                await self._remember_joined_chat(session, account, client, chat, raw)
+                await self._verify_after_join(client, chat, auto_verify=auto_verify, timeout=verify_timeout)
+            return chat, not already
+        return entity, False
 
     async def _record_campaign_sent(
         self, session: Any, task: Task, account: TgAccount, entity: Any, text: str, sent: Any
@@ -593,23 +662,37 @@ class CampaignTasksMixin:
         rng = self._campaign_rng(task, payload)
 
         if payload.get("target_group"):
-            targets = [await self._resolve_group_entity(session, task, payload, client)]
+            raw_targets = [str(payload["target_group"]).strip()]
         else:
             raw_targets = [str(item).strip() for item in (payload.get("targets") or []) if str(item).strip()]
-            if not raw_targets:
-                raise TaskFailure("素材群发任务缺少目标", retryable=False)
-            targets = [
-                await self._resolve_member_entity(client, raw, session=session, account=account)
-                for raw in raw_targets
-            ]
+        if not raw_targets:
+            raise TaskFailure("素材群发任务缺少目标", retryable=False)
+        ensure_membership = bool(payload.get("ensure_membership"))
+        auto_verify = bool(payload.get("auto_verify", True))
+        verify_timeout = float(payload.get("verify_timeout") or 150)
+        join_min = self._interval_of(payload, "join_min_interval", 20.0)
+        join_max = self._interval_of(payload, "join_max_interval", 60.0)
 
         min_interval = self._interval_of(payload, "min_interval", 3.0)
         max_interval = self._interval_of(payload, "max_interval", 8.0)
         caption = naturalize(material.text, rng) if (material.text and payload.get("naturalize")) else (material.text or "")
         sent = failed = 0
         failures: list[dict] = []
-        for index, entity in enumerate(targets):
+        # 逐个目标「解析 / 补群 → 发送」：单个目标打不开不再连坐整条任务
+        for index, raw in enumerate(raw_targets):
+            joined_now = False
+            entity: Any = None
             try:
+                entity, joined_now = await self._material_target_entity(
+                    session,
+                    task,
+                    account,
+                    client,
+                    raw,
+                    ensure_membership=ensure_membership,
+                    auto_verify=auto_verify,
+                    verify_timeout=verify_timeout,
+                )
                 if material.kind == MaterialKind.text:
                     body = str(material.text or "").strip()
                     if not body:
@@ -632,14 +715,19 @@ class CampaignTasksMixin:
                 sent += 1
                 await self._report_progress(
                     session, task, stage="sending",
-                    detail=f"已发 {sent}/{len(targets)}", sent=sent, total=len(targets),
+                    detail=f"已发 {sent}/{len(raw_targets)}", sent=sent, total=len(raw_targets),
                 )
             except Exception as exc:  # noqa: BLE001
                 failed += 1
-                failures.append({"target": str(getattr(entity, "id", "")), "error": describe_exception(exc)})
+                failures.append({"target": raw, "error": describe_exception(exc)})
                 await self._note_account_status(session, account, exc)
-            if index < len(targets) - 1:
-                await sleep_human(min_interval, max_interval, rng)
+                await self._mark_target_unreachable(session, account, raw, entity, exc)
+            if index < len(raw_targets) - 1:
+                # 刚补过群的任务按加群间隔放慢，别在一分钟内连进好几个群
+                if joined_now:
+                    await sleep_human(join_min, join_max, rng)
+                else:
+                    await sleep_human(min_interval, max_interval, rng)
 
         if sent == 0 and failed:
             raise TaskFailure(f"素材群发全部失败，首错：{failures[0]['error']}", retryable=False)
@@ -663,6 +751,46 @@ class CampaignTasksMixin:
                 retryable=False,
             )
         return str(path)
+
+    async def _mark_target_unreachable(
+        self, session: Any, account: TgAccount, target: str, entity: Any, exc: BaseException
+    ) -> None:
+        """发送失败说明「这个号在这个群发不了」时，把会话标成不可发言（can_send=False）。
+
+        只认会话级错误：被禁言 / 已被移出 / 群变私有。账号级错误（PeerFlood、全局限制）
+        不该连累某个具体的群。标下来之后，覆盖预览和轮询分配就不会再把这个群派给这个号，
+        少一次必败的尝试；真正重新同步会话时这个值会被刷回来。
+        """
+        text = describe_exception(exc)
+        if not any(
+            hint in text
+            for hint in ("ChatWriteForbiddenError", "UserNotParticipantError", "ChannelPrivateError", "没有在该会话发言的权限")
+        ):
+            return
+        raw = (target or "").strip()
+        chat_id = getattr(entity, "id", None) if entity is not None else None
+        if chat_id:
+            clause = Dialog.tg_chat_id == int(chat_id)
+        elif raw.startswith("@"):
+            clause = Dialog.username == raw.lstrip("@")
+        elif raw.lstrip("-").isdigit():
+            clause = Dialog.tg_chat_id == int(raw)
+        else:
+            return
+        try:
+            await session.execute(
+                update(Dialog).where(clause, Dialog.account_id == account.id).values(can_send=False)
+            )
+        except Exception as exc2:  # noqa: BLE001 - 回写失败不该把发送失败变成任务异常
+            self.log.warning(
+                "回写会话可发言状态失败",
+                extra={
+                    "worker_id": self.worker.worker_id,
+                    "account_id": str(account.id),
+                    "target": raw,
+                    "error": str(exc2)[:200],
+                },
+            )
 
     # ---------------- 加群 / 退群 / 强拉 ----------------
 

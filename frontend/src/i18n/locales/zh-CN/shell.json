@@ -28,6 +28,8 @@
       "campaignsDesc": "批量私信、群发、素材、加退群、强拉、改资料、吵群、拟人发言",
       "campaignsMaterials": "素材库",
       "campaignsMaterialsDesc": "文字与媒体素材，批量动作共用",
+      "campaignsMaterialSend": "素材群发",
+      "campaignsMaterialSendDesc": "一条素材发多个群，可按名称成组轮发、按天定时",
       "campaignsJoinSend": "加群群发",
       "campaignsJoinSendDesc": "逐群「加群 → 过验证 → 发内容」，一个号一条任务",
       "campaignsBatches": "批次进度",

@@ -36,7 +36,10 @@ class Material(Base, TimestampMixin):
     __tablename__ = "materials"
 
     id: Mapped[uuid.UUID] = uuid_pk()
+    # 素材名可以重复（例如同一批广告文案都叫 007456）
     name: Mapped[str] = mapped_column(String(128), nullable=False)
+    # 文字素材的全库连续编号，从 1 开始递增不按名称重置；0 表示没有编号（媒体上传）
+    seq: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
     kind: Mapped[MaterialKind] = mapped_column(
         Enum(
             MaterialKind,

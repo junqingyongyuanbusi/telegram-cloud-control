@@ -9,7 +9,7 @@ from __future__ import annotations
 import logging
 import pathlib
 import uuid
-from typing import Optional
+from typing import List, Optional
 
 from fastapi import (
     APIRouter,
@@ -29,7 +29,15 @@ from app.api.routers import build_order_by
 from app.config import settings
 from app.core.audit import write_audit
 from app.models import MATERIAL_KIND_LABELS, Material, MaterialKind, User
-from app.schemas import MaterialCreate, MaterialListResponse, MaterialOut
+from app.schemas import (
+    MaterialCreate,
+    MaterialImportRequest,
+    MaterialImportResult,
+    MaterialListResponse,
+    MaterialNameGroup,
+    MaterialOut,
+)
+from app.services.material_import import import_message_pairs, next_text_seq, parse_message_pairs
 
 logger = logging.getLogger(__name__)
 
@@ -79,14 +87,18 @@ async def list_materials(
     if q:
         conditions.append(Material.name.ilike(f"%{q.strip()}%"))
     total = await session.scalar(select(func.count()).select_from(Material).where(*conditions))
-    order_by = build_order_by(
-        sort=sort,
-        order=order,
-        mapping={"created_at": Material.created_at, "name": Material.name},
-        default_field="created_at",
-        default_order="desc",
-        tiebreaker=Material.id,
-    )
+    if sort is None and order is None:
+        # 默认按「名称 + 编号」读，同组素材自然排在一起
+        order_by = [Material.name.asc(), Material.seq.asc(), Material.created_at.asc()]
+    else:
+        order_by = build_order_by(
+            sort=sort,
+            order=order,
+            mapping={"created_at": Material.created_at, "name": Material.name, "seq": Material.seq},
+            default_field="created_at",
+            default_order="desc",
+            tiebreaker=Material.id,
+        )
     rows = list(
         (
             await session.scalars(
@@ -102,6 +114,48 @@ async def list_materials(
     )
 
 
+# 必须声明在 /{material_id} 之前，否则 "name-groups" 会先被 UUID 路由吃掉
+@router.get("/name-groups", response_model=List[MaterialNameGroup], summary="按名称分组的素材池")
+async def list_material_name_groups(
+    kind: Optional[MaterialKind] = Query(default=None),
+    q: Optional[str] = Query(default=None, description="按名称过滤"),
+    session: AsyncSession = Depends(get_session),
+    user: User = Depends(get_current_user),
+) -> List[MaterialNameGroup]:
+    """素材名可以重复：同名的一组就是一个可轮发的池（例如 007456 有 12 条）。
+
+    分组只按 name 精确相等，不做前缀匹配，007456 与 007457 互不影响。
+    媒体素材没有名称（name 为空），不进池子。
+    """
+    conditions = [Material.name.is_not(None), Material.name != ""]
+    if kind is not None:
+        conditions.append(Material.kind == kind)
+    if q:
+        conditions.append(Material.name.ilike(f"%{q.strip()}%"))
+    rows = (
+        await session.execute(
+            select(
+                Material.name,
+                func.count(Material.id),
+                func.min(Material.seq),
+                func.max(Material.seq),
+            )
+            .where(*conditions)
+            .group_by(Material.name)
+            .order_by(Material.name.asc())
+        )
+    ).all()
+    return [
+        MaterialNameGroup(
+            name=str(name),
+            count=int(count or 0),
+            seq_min=int(seq_min or 0),
+            seq_max=int(seq_max or 0),
+        )
+        for name, count, seq_min, seq_max in rows
+    ]
+
+
 @router.post("", response_model=MaterialOut, summary="新建文字素材")
 async def create_text_material(
     payload: MaterialCreate,
@@ -113,8 +167,10 @@ async def create_text_material(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="媒体素材请用 /api/materials/upload 上传；该接口只收文字素材",
         )
+    name = payload.name.strip()
     row = Material(
-        name=payload.name.strip(),
+        name=name,
+        seq=await next_text_seq(session),
         kind=MaterialKind.text,
         text=(payload.text or "").strip(),
         created_by=user.id,
@@ -132,6 +188,33 @@ async def create_text_material(
     await session.refresh(row)
     logger.info("新建文字素材 material_id=%s by=%s", row.id, user.username)
     return _material_out(row)
+
+
+@router.post("/import", response_model=MaterialImportResult, summary="粘贴导入文字素材")
+async def import_materials(
+    payload: MaterialImportRequest,
+    session: AsyncSession = Depends(get_session),
+    user: User = Depends(get_current_user),
+) -> MaterialImportResult:
+    try:
+        pairs = parse_message_pairs(payload.content)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    outcome = await import_message_pairs(session, pairs, user_id=user.id)
+    await write_audit(
+        session,
+        action="material.import",
+        user_id=user.id,
+        target_type="material",
+        detail={
+            "created": outcome.created,
+            "skipped": outcome.skipped,
+            "codes": sorted({pair.code for pair in pairs}),
+        },
+    )
+    await session.commit()
+    logger.info("粘贴导入素材 created=%s skipped=%s by=%s", outcome.created, outcome.skipped, user.username)
+    return MaterialImportResult(created=outcome.created, skipped=outcome.skipped)
 
 
 @router.post("/upload", response_model=MaterialOut, summary="上传媒体素材（图片 / 视频 / 文件）")

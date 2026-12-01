@@ -16,7 +16,7 @@ import logging
 import math
 import uuid
 from datetime import datetime, timedelta, timezone
-from typing import Any, Callable, List, Optional
+from typing import Any, Awaitable, Callable, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import func, select, text
@@ -61,6 +61,8 @@ from app.schemas import (
     JoinGroupRequest,
     JoinMissingRequest,
     LeaveGroupRequest,
+    MaterialCoverageOut,
+    MaterialCoverageRequest,
     MaterialSendRequest,
     PersonaRequest,
     ProfileBulkRequest,
@@ -73,6 +75,8 @@ from app.schemas.campaign import (
     ScheduleOut,
     ScheduleUpdateRequest,
 )
+from app.services.campaign_scheduler import fire_schedule, initial_next_run, next_daily_run
+from app.services.material_pick import MaterialNotFound, resolve_material
 
 logger = logging.getLogger(__name__)
 
@@ -241,31 +245,83 @@ async def _split_by_quota(
     return ready, out_of_quota, cost
 
 
+def _target_clause(target: str) -> Optional[Any]:
+    """目标群 → dialogs 查询条件：支持 @username、-100xxx、dialog_id 三种写法。
+
+    返回 None 表示认不出这个目标（例如邀请链接、手机号），调用方按「未知」处理。
+    """
+    raw = (target or "").strip()
+    if not raw:
+        return None
+    if raw.startswith("@"):
+        return Dialog.username == raw.lstrip("@")
+    if raw.lstrip("-").isdigit():
+        return Dialog.tg_chat_id == int(raw)
+    try:
+        return Dialog.id == uuid.UUID(raw)
+    except ValueError:
+        return None
+
+
+def _can_join_target(target: str) -> bool:
+    """这个目标能不能靠「加群」补上：邀请链接或公开 @用户名可以，纯数字群 ID 不行。"""
+    raw = (target or "").strip()
+    if not raw:
+        return False
+    if raw.lstrip("-").isdigit():
+        return False
+    return raw.startswith("@") or "t.me/" in raw or "joinchat" in raw or raw.startswith("+")
+
+
 async def _accounts_in_target_chat(
-    session: AsyncSession, accounts: List[TgAccount], target: str
+    session: AsyncSession, accounts: List[TgAccount], target: str, *, sendable_only: bool = True
 ) -> List[TgAccount]:
     """只留下「这个号确实在那个群里」的账号。
 
     群发到不在的群只会换一次「无法向该会话发消息」的失败：白占队列、还多挨一次限流。
     依据是系统已经同步下来的会话列表（dialogs）——@username、-100xxx、dialog_id 三种写法都能对上。
+    `sendable_only` 默认只算「能发言」的会话：被禁言、频道里没发言权的号发不出去，
+    不该占轮询名额；加群任务要的是「在不在」而不是「能不能说」，那边传 False。
     """
-    raw = (target or "").strip()
-    if not raw or not accounts:
+    clause = _target_clause(target)
+    if clause is None or not accounts:
         return accounts
-    if raw.startswith("@"):
-        clause = Dialog.username == raw.lstrip("@")
-    elif raw.lstrip("-").isdigit():
-        clause = Dialog.tg_chat_id == int(raw)
-    else:
-        try:
-            clause = Dialog.id == uuid.UUID(raw)
-        except ValueError:
-            return accounts
-    rows = await session.scalars(
-        select(Dialog.account_id).where(clause, Dialog.account_id.in_([a.id for a in accounts]))
-    )
+    query = select(Dialog.account_id).where(clause, Dialog.account_id.in_([a.id for a in accounts]))
+    if sendable_only:
+        query = query.where(Dialog.can_send.is_(True))
+    rows = await session.scalars(query)
     members = {row for row in rows if row is not None}
     return [account for account in accounts if account.id in members]
+
+
+async def _assign_targets_for_round_robin(
+    session: AsyncSession, accounts: List[TgAccount], targets: List[str], *, ensure_membership: bool
+) -> tuple[Dict[uuid.UUID, List[str]], List[str]]:
+    """轮询模式下按「谁在这个群里」分配目标，而不是盲切。
+
+    规则（智能补）：
+    - 群里已有账号在，就分给其中当前任务最少的那个号，保证负载均衡；
+    - 一个在群账号都没有时，开关打开且目标能加群（邀请链接 / 公开 @用户名），
+      派给当前任务最少的号，Worker 到点会先加群再发；
+    - 否则这个群跳过并回报，不派必败的任务。
+
+    返回 (每个号分到的目标, 被跳过的目标列表)。
+    """
+    load = {account.id: 0 for account in accounts}
+    assigned: Dict[uuid.UUID, List[str]] = {account.id: [] for account in accounts}
+    skipped: List[str] = []
+    for target in targets:
+        members = await _accounts_in_target_chat(session, accounts, target)
+        if members:
+            owner = min(members, key=lambda account: load[account.id])
+        elif ensure_membership and _can_join_target(target):
+            owner = min(accounts, key=lambda account: load[account.id])
+        else:
+            skipped.append(target)
+            continue
+        assigned[owner.id].append(target)
+        load[owner.id] += 1
+    return assigned, skipped
 
 
 def _merge_results(
@@ -296,6 +352,7 @@ async def _submit_campaign(
     session: AsyncSession,
     user: User,
     per_account: Optional[Callable[[TgAccount, int, int], dict]] = None,
+    planner: Optional[Callable[[List[TgAccount]], Awaitable[tuple[Dict[uuid.UUID, List[str]], List[str]]]]] = None,
     priority: int = 80,
     account_filter: Optional[Callable[[List[TgAccount]], Any]] = None,
     usable_only: bool = True,
@@ -328,6 +385,8 @@ async def _submit_campaign(
     batch_id = uuid.uuid4()
     items: List[BulkAccountResult] = []
     task_ids: List[uuid.UUID] = []
+    #: 轮询切片分不到目标的号（目标数少于账号数），单独计数，别混进「额度不足」
+    target_skipped = 0
 
     # 额度预检：今日额度不够的号当场标出来，不派下去干等到明天
     accounts, out_of_quota, quota_cost = await _split_by_quota(accounts, task_type)
@@ -345,6 +404,21 @@ async def _submit_campaign(
         )
 
     stagger = max(0.0, float(settings.campaign_stagger_seconds))
+    # 目标 → 账号的分配方案（轮询按成员资格分），在额度过滤之后算，只算一次
+    planned: Optional[Dict[uuid.UUID, List[str]]] = None
+    skipped_targets: List[str] = []
+    if planner is not None:
+        planned, skipped_targets = await planner(accounts)
+        if not any(planned.values()):
+            sample = "、".join(skipped_targets[:3])
+            more = f" 等 {len(skipped_targets)} 个" if len(skipped_targets) > 3 else ""
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    f"这些群在会话缓存里都没有可发言的账号（{sample}{more}）："
+                    "先在「会话」里同步这些号的群列表；私有群请用邀请链接，并打开「不在群的号先加群再发」"
+                ),
+            )
     for index, account in enumerate(accounts):
         payload = {
             **params,
@@ -352,9 +426,20 @@ async def _submit_campaign(
             "account_index": index,
             "account_count": len(accounts),
         }
-        if per_account is not None:
+        extra: dict = {}
+        if planned is not None:
+            extra = {"targets": planned.get(account.id, [])}
+        elif per_account is not None:
             # 第 3 个参数是账号总数：轮询切分需要它才能算出「这个号该拿哪些目标」
-            payload.update(per_account(account, index, len(accounts)))
+            extra = per_account(account, index, len(accounts))
+        if extra:
+            # 目标数少于账号数时，轮询切片会出现空列表。发给它只会变成一条必然失败的
+            # 「缺少目标」任务，直接跳过并如实回执（有 target_group 的动作不受影响）。
+            if "targets" in extra and not extra["targets"] and not params.get("target_group"):
+                target_skipped += 1
+                items.append(_item(account, message="轮询分配后没有目标，已跳过"))
+                continue
+            payload.update(extra)
         try:
             task = await enqueue_task(
                 session,
@@ -390,14 +475,15 @@ async def _submit_campaign(
         {"task_id": None, "type": task_type.value, "ok": True, "detail": f"批次 {batch_id} 已排队 {len(task_ids)} 个号"}
     )
     succeeded = sum(1 for item in items if item.ok and item.task_id)
-    quota_skipped = sum(1 for item in items if item.ok and not item.task_id)
+    quota_skipped = sum(1 for item in items if item.ok and not item.task_id) - target_skipped
     failed = sum(1 for item in items if not item.ok)
     logger.info(
-        "批量运营提交 action=%s batch=%s 成功=%s 额度跳过=%s 失败=%s by=%s",
+        "批量运营提交 action=%s batch=%s 成功=%s 额度跳过=%s 无目标跳过=%s 失败=%s by=%s",
         action,
         batch_id,
         succeeded,
         quota_skipped,
+        target_skipped,
         failed,
         user.username,
     )
@@ -407,12 +493,14 @@ async def _submit_campaign(
         message=(
             f"批次 {batch_id}：已排队 {succeeded} 个号"
             + (f"，{quota_skipped} 个号今日额度不足、已跳过" if quota_skipped else "")
+            + (f"，{target_skipped} 个号轮询后没有目标、已跳过" if target_skipped else "")
+            + (f"，{len(skipped_targets)} 个群没有在群账号、已跳过" if skipped_targets else "")
             + (f"，失败 {failed} 个" if failed else "")
         ),
         requested=len(accounts) + len(out_of_quota),
         succeeded=succeeded,
         failed=failed,
-        skipped=quota_skipped,
+        skipped=quota_skipped + target_skipped,
         truncated=truncated,
         batch_id=batch_id,
         task_ids=task_ids,
@@ -567,16 +655,33 @@ async def material_send(
     session: AsyncSession = Depends(get_session),
     user: User = Depends(get_current_user),
 ) -> BulkResultResponse:
-    material = await session.get(Material, payload.material_id)
-    if material is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="素材不存在")
+    try:
+        material = await resolve_material(
+            session, material_id=payload.material_id, material_name=payload.material_name
+        )
+    except MaterialNotFound as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     params = {
         "material_id": str(material.id),
         "target_group": payload.target_group.strip() if payload.target_group else None,
         "targets": payload.targets,
         "min_interval": payload.min_interval,
         "max_interval": payload.max_interval,
+        # 不在群的号先加群再发：补群参数随任务下发，worker 复用加群群发那套加群与验证逻辑
+        "ensure_membership": payload.ensure_membership,
+        "auto_verify": payload.auto_verify,
+        "verify_timeout": payload.verify_timeout,
+        "join_min_interval": payload.join_min_interval,
+        "join_max_interval": payload.join_max_interval,
     }
+    async def _plan_round_robin(accounts: List[TgAccount]) -> tuple[Dict[uuid.UUID, List[str]], List[str]]:
+        return await _assign_targets_for_round_robin(
+            session,
+            accounts,
+            list(payload.targets or []),
+            ensure_membership=payload.ensure_membership,
+        )
+
     return await _submit_campaign(
         action="campaign.material_send",
         task_type=TaskType.material_send,
@@ -584,13 +689,42 @@ async def material_send(
         params={**params, "dispatch": payload.dispatch},
         session=session,
         user=user,
-        # 轮询模式：目标列表按账号切片，多号并行分摊
-        per_account=(
-            (lambda account, index, total: {"targets": _split_round_robin(payload.targets or [], index, total)})
+        # 轮询模式：按「谁在这个群里」分配目标，没人在群的群要么派一个号去补，要么跳过
+        planner=(
+            _plan_round_robin
             if payload.dispatch == "round_robin" and payload.targets
             else None
         ),
     )
+
+
+@router.post(
+    "/material-send/coverage",
+    response_model=MaterialCoverageOut,
+    summary="素材群发：预览每个目标群能覆盖到几个账号",
+)
+async def material_send_coverage(
+    payload: MaterialCoverageRequest,
+    session: AsyncSession = Depends(get_session),
+    user: User = Depends(get_current_user),
+) -> MaterialCoverageOut:
+    """只读预览：按 dialogs 缓存看每个目标群有几个可发言的号。
+
+    提交素材群发前用它确认覆盖，别等任务跑完才发现某个群一个号都不在。
+    """
+    accounts, _, _ = await _resolve_accounts(session, user, payload, usable_only=True)
+    rows: List[dict] = []
+    for target in payload.targets:
+        members = await _accounts_in_target_chat(session, accounts, target)
+        rows.append(
+            {
+                "target": target,
+                "member_count": len(members),
+                "total_accounts": len(accounts),
+                "joinable": _can_join_target(target),
+            }
+        )
+    return MaterialCoverageOut(total_accounts=len(accounts), targets=rows)
 
 
 # ---------------- 加群群发（一号一条流水线）/ 退群 / 强拉 ----------------
@@ -1174,7 +1308,8 @@ async def join_missing(
     for account in accounts:
         missing: List[str] = []
         for target in payload.targets:
-            if not await _accounts_in_target_chat(session, [account], target):
+            # 这里判的是「在不在群里」，不是「能不能发言」：被禁言的群不用再加一遍
+            if not await _accounts_in_target_chat(session, [account], target, sendable_only=False):
                 missing.append(target)
         if not missing:
             items.append(_item(account, message="已经在所有目标群里，跳过"))
@@ -1294,16 +1429,22 @@ async def group_options(
 
 def _schedule_target_summary(action: str, payload: dict) -> str:
     """列表里那一行人话：目标是谁、多少个。"""
+    targets = [str(item) for item in (payload.get("targets") or []) if str(item).strip()]
+    if action == "material_send":
+        name = str(payload.get("material_name") or "").strip()
+        material = f"素材 {name}" if name else f"素材 #{str(payload.get('material_id') or '')[:8]}"
+        if payload.get("target_group"):
+            return f"{material} → {payload['target_group']}"
+        return f"{material} → {len(targets)} 个目标" if targets else f"{material}（没有目标）"
     if action == "group_broadcast":
         return str(payload.get("target_group") or "（没有目标群）")
-    targets = [str(item) for item in (payload.get("targets") or []) if str(item).strip()]
     if not targets:
         return "（没有目标）"
     return targets[0] + (f" 等 {len(targets)} 个" if len(targets) > 1 else "")
 
 
-def _validate_schedule_payload(action: str, raw: dict) -> None:
-    """建计划时先用对应请求类校验一遍：填错当场报，别等到点才发现。"""
+def _validate_schedule_payload(action: str, raw: dict):
+    """建计划时先用对应请求类校验一遍：填错当场报，别等到点才发现。返回校验后的请求对象。"""
     builders = {
         "bulk_pm": BulkPmRequest,
         "group_broadcast": GroupBroadcastRequest,
@@ -1313,7 +1454,7 @@ def _validate_schedule_payload(action: str, raw: dict) -> None:
     if builder is None:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"不支持定时的动作：{action}")
     try:
-        builder(**(raw or {}))
+        return builder(**(raw or {}))
     except Exception as exc:  # noqa: BLE001 - pydantic 的报错直接透给用户
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST, detail=f"计划参数不合法：{exc}"
@@ -1331,6 +1472,10 @@ def _schedule_out(row: CampaignSchedule, names: dict) -> ScheduleOut:
         action_label=SCHEDULE_ACTION_LABELS.get(action, action),
         target_summary=_schedule_target_summary(action, payload),
         interval_minutes=row.interval_minutes,
+        repeat_kind=row.repeat_kind,
+        daily_time=row.daily_time,
+        total_runs=row.total_runs,
+        scheduled_runs=row.scheduled_runs,
         send_window=row.send_window,
         enabled=row.enabled,
         next_run_at=row.next_run_at,
@@ -1365,15 +1510,33 @@ async def create_schedule(
     session: AsyncSession = Depends(get_session),
     user: User = Depends(get_current_user),
 ) -> ScheduleOut:
-    _validate_schedule_payload(payload.action, payload.payload)
+    request_obj = _validate_schedule_payload(payload.action, payload.payload)
+    if isinstance(request_obj, MaterialSendRequest):
+        # 建计划时就确认池子存在：名字打错、素材被删都当场报，别等到 10 点才失败
+        try:
+            await resolve_material(
+                session,
+                material_id=request_obj.material_id,
+                material_name=request_obj.material_name,
+            )
+        except MaterialNotFound as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     row = CampaignSchedule(
         name=payload.name.strip(),
         action=payload.action,
         payload=payload.payload,
         interval_minutes=payload.interval_minutes,
+        repeat_kind=payload.repeat_kind,
+        daily_time=payload.daily_time.strip(),
+        total_runs=payload.total_runs,
         send_window=payload.send_window.strip(),
         enabled=payload.enabled,
-        next_run_at=_now() + timedelta(minutes=payload.start_in_minutes),
+        next_run_at=initial_next_run(
+            _now(),
+            repeat_kind=payload.repeat_kind,
+            daily_time=payload.daily_time.strip(),
+            start_in_minutes=payload.start_in_minutes,
+        ),
         created_by=user.id,
     )
     session.add(row)
@@ -1383,7 +1546,13 @@ async def create_schedule(
         user_id=user.id,
         target_type="campaign_schedule",
         target_id=str(row.id),
-        detail={"action": payload.action, "interval_minutes": payload.interval_minutes},
+        detail={
+            "action": payload.action,
+            "interval_minutes": payload.interval_minutes,
+            "repeat_kind": payload.repeat_kind,
+            "daily_time": payload.daily_time,
+            "total_runs": payload.total_runs,
+        },
     )
     await session.commit()
     await session.refresh(row)
@@ -1403,9 +1572,20 @@ async def update_schedule(
     data = payload.model_dump(exclude_unset=True)
     for key, value in data.items():
         setattr(row, key, value)
-    # 重新启用时把下次执行拉到将来：否则一开开关就补跑一轮，看起来像「刚开就发」
-    if data.get("enabled") is True and row.next_run_at <= _now():
-        row.next_run_at = _now() + timedelta(minutes=max(1, int(row.interval_minutes or 30)))
+    now = _now()
+    # 手动重开已跑满的计划 = 从头再跑一轮，否则一开就立刻再次「完成」
+    if data.get("enabled") is True and row.total_runs > 0 and row.scheduled_runs >= row.total_runs:
+        row.scheduled_runs = 0
+    # 节奏变了就按新节奏重算下次时间；重新启用且已过期时同理，避免一开开关就补跑
+    rhythm_changed = any(key in data for key in ("repeat_kind", "daily_time"))
+    if row.repeat_kind == "daily":
+        if rhythm_changed or (data.get("enabled") is True and row.next_run_at <= now):
+            try:
+                row.next_run_at = next_daily_run(now, row.daily_time)
+            except ValueError as exc:
+                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    elif rhythm_changed or (data.get("enabled") is True and row.next_run_at <= now):
+        row.next_run_at = now + timedelta(minutes=max(1, int(row.interval_minutes or 30)))
     await session.commit()
     await session.refresh(row)
     return _schedule_out(row, {})
@@ -1439,12 +1619,10 @@ async def run_schedule_now(
     session: AsyncSession = Depends(get_session),
     user: User = Depends(get_current_user),
 ) -> ScheduleOut:
-    """手动催一次：跑完按间隔顺延，跟自动跑完全同一条路径。"""
-    from app.services import campaign_scheduler  # 延迟导入：服务层反过来要用本模块
-
+    """手动催一次：只加 run_count，不占天数、不挪下次时间。手动选材随机，不占轮发序号。"""
     row = await session.get(CampaignSchedule, schedule_id)
     if row is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="计划不存在")
-    await campaign_scheduler.fire_schedule(session, row)
+    await fire_schedule(session, row, manual=True)
     await session.refresh(row)
     return _schedule_out(row, {user.id: user.username})

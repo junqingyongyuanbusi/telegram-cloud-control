@@ -3329,12 +3329,8 @@ body .ant-spin-container::after {
    批量私信「用谁发」不加宽限：默认只有一个字段时 auto-fit 会把它拉满整行，Segmented 用 block
    铺满；选 Bot 后两个字段各占一半，两种状态都是整行。 */
 .tg-form-grid > .ant-form-item.tg-pm-supply { max-width: 428px; }/* 无号时自动补号：开关条不需要 651 */
-.tg-form-body > .ant-form-item.tg-mat-dispatch { grid-column: span 4; }  /* 素材群发 分发方式 */
 .tg-form-body > .ant-form-item.tg-join-dispatch { grid-column: span 6; } /* 加群 分发方式 */
 .tg-form-body > .ant-form-item.tg-leave-dispatch { grid-column: span 4; }/* 退群 分发方式 */
-/* 素材群发的「间隔」参数行：8 列，与右边 4 列的分发方式并排成满行（8 + 4 = 12） */
-.tg-form-body > .ant-space.tg-mat-intervals { grid-column: span 8; }
-.tg-form-body > .ant-space.tg-mat-intervals .ant-space-item { flex: 1 1 300px; min-width: 200px; }
 
 /* ---- 批次 B/C：退群页三件套一行排满（要退的群 5 + 开关 3 + 分发方式 4 = 12 列）----
    「退出后删除该会话记录」有 10 个字，205px 的 span2 卡片放不下一行会折成两行，
@@ -3395,12 +3391,10 @@ body .ant-spin-container::after {
   .tg-form-body > .ant-form-item.tg-pm-material,
   .tg-form-body > .ant-form-item.tg-pf-bio,
   .tg-form-body > .ant-form-item.tg-persona-texts,
-  .tg-form-body > .ant-form-item.tg-mat-dispatch,
   .tg-form-body > .ant-form-item.tg-join-dispatch { grid-column: 1 / -1; }
   /* 等高行里的「非开关、非退群三件套」字段整行；退群那三个保持 5/3/4 并排
      （否则开关独占一行只剩 15% 填充） */
   .tg-form-body > .ant-form-item.tg-field-line:not(.tg-field-switch):not(.tg-leave-targets):not(.tg-leave-dispatch) { grid-column: 1 / -1; }
-  .tg-form-body > .ant-space.tg-mat-intervals { grid-column: 1 / -1; }
   /* 批量改资料 Space 内的定宽字段压窄一档，三个才能排在同一行 */
   .tg-form-body > .ant-space.tg-pf-lines .ant-space-item { flex: 1 1 280px; }
 }
@@ -3412,4 +3406,97 @@ body .ant-spin-container::after {
   .tg-form-grid > .ant-form-item.tg-pm-num { grid-column: span 3; }
   .tg-form-body > .ant-space.tg-pf-lines .ant-space-item { flex: 1 1 100%; }
 }
+
+/* ================= 素材群发页排版 v2 ==========================================
+   上一版的问题（截图实测）：Segmented「素材来源」是 .tg-form-body 的顶层字段，撞上
+   :has(.ant-segmented) 的整行规则，独自占一整行卡片；选群按钮是裸 div，掉进网格
+   下一格，和「私信目标」对不齐；间隔参数用 Space 拉宽，数字输入被撑到 430px。
+   这一版跟批量私信页一致：分组标题 + .tg-form-grid，控件宽度按内容收窄；
+   素材来源取 1fr : 2fr，左列边线与下面三列的节奏行（各 1/3）对齐。
+   目标列表把群和私信人合成一个字段后单独占满整行，长列表看得清。 */
+.tg-form-grid.tg-mat-source {
+  /* auto-fit 在只有 2 个字段时轨道会折叠、两张卡拉成一半一半，这里固定比例 */
+  grid-template-columns: minmax(0, 1fr) minmax(0, 2fr);
+}
+.tg-mat-source .ant-segmented { max-width: 300px; }
+.tg-mat-source .ant-select { max-width: 520px; }
+.tg-mat-rhythm .ant-input-number { max-width: 200px; }
+.tg-mat-rhythm .ant-segmented { max-width: 440px; }
+/* 发送目标是一张整行卡片：群和私信目标混排在同一张列表里 */
+.tg-form-body > .ant-form-item.tg-mat-targets-full { grid-column: 1 / -1; }
+/* 「不在群的号先加群再发」：整行一条，标签在左、开关在右 */
+.tg-form-body > .ant-form-item.tg-mat-join-missing { grid-column: 1 / -1; }
+.tg-form-body > .ant-form-item.tg-mat-join-missing .ant-form-item-row {
+  display: flex;
+  flex-direction: row;
+  flex-wrap: nowrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.tg-form-body > .ant-form-item.tg-mat-join-missing .ant-form-item-label {
+  flex: 1 1 auto;
+  width: auto;
+  min-width: 0;
+  padding-bottom: 0;
+}
+.tg-form-body > .ant-form-item.tg-mat-join-missing .ant-form-item-control {
+  flex: 0 0 auto;
+  width: auto;
+  max-width: fit-content;
+}
+/* 选群按钮落在「发送目标」卡片底部（Form.Item extra），跟字段同框 */
+.tg-mat-targets-full .ant-form-item-extra { margin-top: 8px; }
+.tg-mat-targets-full .ant-form-item-extra .ant-space { margin-bottom: 0; }
+/* 覆盖预览：按钮与结果同排换行，结果用 Tag 压缩成一行一个目标 */
+.tg-coverage {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+}
+.tg-coverage-list {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.tg-coverage-summary {
+  color: var(--tg-text-3, #8c8c8c);
+  font-size: 12px;
+}
+.tg-coverage-list .ant-tag { margin-inline-end: 0; }
+
+/* ---- 定时队列：五格等宽控件条，替掉原先宽度各异的 flex 行 ---- */
+.tg-schedule-grid {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 12px 18px;
+  align-items: end;
+}
+.tg-schedule-grid > .ant-form-item { margin-bottom: 0; min-width: 0; }
+.tg-schedule-grid .ant-input,
+.tg-schedule-grid .ant-input-number,
+.tg-schedule-grid .ant-segmented { width: 100%; }
+.tg-schedule-grid .ant-input-number { max-width: 220px; }
+/* 开关和旁边的输入框一样「标签在上、控件在下」，五个标签才能排在同一条基线上 */
+@media (max-width: 1400px) { .tg-schedule-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+@media (max-width: 900px) { .tg-schedule-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 1100px) {
+  .tg-form-grid.tg-mat-source { grid-template-columns: minmax(0, 1fr); }
+}
+
+/* ---- 定时计划空状态：一行说明，别再撑出一整块空白 ---- */
+.tg-empty-inline {
+  display: flex; align-items: center; justify-content: center; gap: 8px;
+  padding: 16px 12px;
+  border: 1px dashed var(--tg-color-border);
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--tg-color-bg-card) 55%, transparent);
+  color: var(--tg-color-text-secondary);
+  font-size: 12.5px;
+}
+.tg-empty-inline .anticon { font-size: 16px; color: var(--tg-color-text-tertiary); }
+
 

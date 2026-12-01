@@ -3,7 +3,7 @@
  *
  * 账号改资料、批量改资料、素材群发等表单都从这里选素材；`kinds` 限定可选类型，
  * 只传一种时让后端按 kind 过滤，传多种或省略时取一页全量再在前端筛。
- * 选项文案带上类型标签，避免同名的文字素材和图片素材分不清。
+ * 选项文案把编号放在名称前面并带上类型标签：名称允许重复，靠编号区分同组素材。
  */
 import { Select } from 'antd';
 import type { SelectProps } from 'antd';
@@ -44,7 +44,10 @@ export default function MaterialSelect({
       : item.kind_label || t(`materialKind.${item.kind}`, { defaultValue: item.kind });
     return {
       value: item.id,
-      label: t('materialSelect.optionLabel', { name: item.name, kind: kindLabel }),
+      label:
+        item.seq > 0
+          ? t('materialSelect.optionLabelSeq', { seq: item.seq, name: item.name, kind: kindLabel })
+          : t('materialSelect.optionLabel', { name: item.name, kind: kindLabel }),
     };
   });
 

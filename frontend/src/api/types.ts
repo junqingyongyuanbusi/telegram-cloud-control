@@ -1016,11 +1016,38 @@ export interface GroupBroadcastRequest extends CampaignScopeRequest {
 }
 
 export interface MaterialSendRequest extends CampaignScopeRequest, CampaignDispatchMixin {
-  material_id: UUID;
+  /** 与 material_name 二选一：指定某一条素材 */
+  material_id?: UUID | null;
+  /** 与 material_id 二选一：按名称成组，每次执行从同名素材里选一条轮发 */
+  material_name?: string | null;
   target_group?: string | null;
   targets?: string[] | null;
   min_interval?: number;
   max_interval?: number;
+  /** 不在群的号先加群再发：邀请链接目标先加群（已在群里跳过）；数字群 ID 加不了，仍只发给已入群的号 */
+  ensure_membership?: boolean;
+  auto_verify?: boolean;
+  verify_timeout?: number;
+  join_min_interval?: number;
+  join_max_interval?: number;
+}
+
+export interface MaterialCoverageRequest extends CampaignScopeRequest {
+  targets: string[];
+}
+
+export interface TargetCoverageOut {
+  target: string;
+  /** 这几个号里有几个在那个群，并且能发言 */
+  member_count: number;
+  total_accounts: number;
+  /** 群链接 / 公开 @用户名 = 可以靠加群补上；纯数字群 ID 补不了 */
+  joinable: boolean;
+}
+
+export interface MaterialCoverageOut {
+  total_accounts: number;
+  targets: TargetCoverageOut[];
 }
 
 export interface JoinAndSendRequest extends CampaignScopeRequest, CampaignDispatchMixin {
@@ -1117,6 +1144,7 @@ export type MaterialKind = 'text' | 'photo' | 'video' | 'document';
 export interface MaterialOut {
   id: UUID;
   name: string;
+  seq: number;
   kind: MaterialKind;
   kind_label: string;
   text: string;
@@ -1133,6 +1161,19 @@ export interface MaterialListResponse {
   total: number;
   page: number;
   page_size: number;
+}
+
+/** 同名素材池：素材名可重复，同名的一组就是可轮发的一组（如 007456 有 12 条） */
+export interface MaterialNameGroup {
+  name: string;
+  count: number;
+  seq_min: number;
+  seq_max: number;
+}
+
+export interface MaterialImportResult {
+  created: number;
+  skipped: number;
 }
 
 export interface CampaignBatchResultItem {
@@ -1588,6 +1629,14 @@ export interface CampaignScheduleOut {
   action_label: string;
   target_summary: string;
   interval_minutes: number;
+  /** interval = 每 N 分钟；daily = 每天固定时刻 */
+  repeat_kind: 'interval' | 'daily';
+  /** HH:MM，本机时区；repeat_kind=daily 时生效 */
+  daily_time: string;
+  /** 0 = 不限次数；7 = 自动跑满 7 次后自动停用 */
+  total_runs: number;
+  /** 已自动执行的次数（手动立即执行不计） */
+  scheduled_runs: number;
   send_window: string;
   enabled: boolean;
   next_run_at: string;
@@ -1602,6 +1651,9 @@ export interface ScheduleCreateRequest {
   action: string;
   name?: string;
   interval_minutes: number;
+  repeat_kind?: 'interval' | 'daily';
+  daily_time?: string;
+  total_runs?: number;
   send_window?: string;
   start_in_minutes?: number;
   enabled?: boolean;
@@ -1611,6 +1663,9 @@ export interface ScheduleCreateRequest {
 export interface ScheduleUpdateRequest {
   name?: string;
   interval_minutes?: number;
+  repeat_kind?: 'interval' | 'daily';
+  daily_time?: string;
+  total_runs?: number;
   send_window?: string;
   enabled?: boolean;
 }

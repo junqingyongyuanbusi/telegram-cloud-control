@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import re
 import uuid
 from datetime import datetime
 from typing import Any, Dict, List, Optional
@@ -226,23 +227,79 @@ class JoinAndSendRequest(BulkScopeRequest):
 
 
 class MaterialSendRequest(BulkScopeRequest):
-    material_id: uuid.UUID = Field(description="素材库里的素材")
-    target_group: Optional[str] = Field(default=None, description="目标群：@username / chat_id / dialog_id")
-    targets: Optional[List[str]] = Field(default=None, description="私信目标列表（不给 target_group 时逐个发）")
+    material_id: Optional[uuid.UUID] = Field(
+        default=None, description="素材库里的指定素材；与 material_name 二选一"
+    )
+    material_name: Optional[str] = Field(
+        default=None,
+        max_length=128,
+        description="按素材名成组：同名素材里每次选一条（定时轮发用），与 material_id 二选一",
+    )
+    target_group: Optional[str] = Field(
+        default=None,
+        description="旧版单群目标（@username / chat_id）；新界面统一走 targets，保留字段只为兼容已建的定时计划",
+    )
+    targets: Optional[List[str]] = Field(
+        default=None, description="发送目标（每行一个）：@用户名 / 手机号 / 群 ID，群与私信目标可混排"
+    )
     min_interval: float = Field(default=3.0, ge=1, le=60)
     max_interval: float = Field(default=8.0, ge=1, le=120)
+    ensure_membership: bool = Field(
+        default=False,
+        description=(
+            "不在群的号先加群再发：邀请链接目标先加群再发（已在群里自动跳过）；"
+            "纯数字群 ID 没有邀请链接，加不了群，仍只发给已入群的号"
+        ),
+    )
+    auto_verify: bool = Field(default=True, description="补加群后自动过入群验证（佩奇 Cap / NuoMi Turnstile）")
+    verify_timeout: int = Field(default=150, ge=30, le=600, description="等待入群验证消息的秒数")
+    join_min_interval: float = Field(default=20.0, ge=5, le=300, description="同一个号两次补加群之间的最小间隔（秒）")
+    join_max_interval: float = Field(default=60.0, ge=5, le=600, description="同一个号两次补加群之间的最大间隔（秒）")
 
     @model_validator(mode="after")
     def _check_target(self):
         self.targets = _validate_targets(self.targets)
+        self.material_name = (self.material_name or "").strip() or None
+        if bool(self.material_id) == bool(self.material_name):
+            raise ValueError("material_id 与 material_name 必须二选一")
         if not self.target_group and not self.targets:
-            raise ValueError("target_group 与 targets 至少要给一个")
+            raise ValueError("至少给一个发送目标：@用户名 / 群 ID / 会话 ID")
         if self.max_interval < self.min_interval:
             raise ValueError("max_interval 不能小于 min_interval")
         return self
 
 
 # ---------------- 加群 / 退群 / 强拉 ----------------
+
+
+class MaterialCoverageRequest(BulkScopeRequest):
+    """素材群发前的覆盖预览：每个目标群在当前账号范围里能覆盖到几个号。"""
+
+    targets: List[str] = Field(
+        default_factory=list, description="要检查的目标群：@username / -100xxx / dialog_id；与素材群发的目标写法一致"
+    )
+
+    @model_validator(mode="after")
+    def _check_targets(self):
+        self.targets = _validate_targets(self.targets)
+        if not self.targets:
+            raise ValueError("至少给一个目标群")
+        return self
+
+
+class TargetCoverageOut(BaseModel):
+    """一个目标群的覆盖情况：dialogs 缓存里能发言的号算「在群」。"""
+
+    target: str
+    member_count: int = 0
+    total_accounts: int = 0
+    joinable: bool = False
+
+
+class MaterialCoverageOut(BaseModel):
+    total_accounts: int = 0
+    targets: List[TargetCoverageOut] = Field(default_factory=list)
+
 
 class JoinGroupRequest(BulkScopeRequest):
     """批量加群：一次可给多个群，群与账号之间按 dispatch 决定怎么配对。"""
@@ -539,6 +596,7 @@ class MaterialCreate(BaseModel):
 class MaterialOut(ORMModel):
     id: uuid.UUID
     name: str
+    seq: int = 0
     kind: MaterialKind
     kind_label: str = ""
     text: str = ""
@@ -555,6 +613,26 @@ class MaterialListResponse(BaseModel):
     total: int
     page: int = 1
     page_size: int = 20
+
+
+class MaterialNameGroup(BaseModel):
+    """同名素材成组：素材群发可以只选名字，由系统在组内轮发。"""
+
+    name: str
+    count: int = 0
+    seq_min: int = 0
+    seq_max: int = 0
+
+
+class MaterialImportRequest(BaseModel):
+    """粘贴导入：编码一行、消息一行，可连续多组。"""
+
+    content: str = Field(min_length=1, max_length=200_000, description="粘贴的 Code / Telegram Message 块")
+
+
+class MaterialImportResult(BaseModel):
+    created: int = 0
+    skipped: int = 0
 
 
 class GenerateTextsRequest(BaseModel):
@@ -592,6 +670,11 @@ SCHEDULE_ACTION_LABELS = {
     "material_send": "素材群发",
 }
 
+#: daily 模式的定点时刻：HH:MM（00:00 - 23:59）
+_DAILY_TIME_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
+
+SCHEDULE_REPEAT_KINDS = ("interval", "daily")
+
 
 class ScheduleCreateRequest(BaseModel):
     """建一条定时计划。
@@ -602,9 +685,12 @@ class ScheduleCreateRequest(BaseModel):
 
     action: str = Field(default="group_broadcast", description="bulk_pm / group_broadcast / material_send")
     name: str = Field(default="", max_length=64, description="计划名；留空则按动作和目标自动拼")
-    interval_minutes: int = Field(default=30, ge=1, le=1440, description="每隔多少分钟跑一次")
+    interval_minutes: int = Field(default=30, ge=1, le=1440, description="每隔多少分钟跑一次（interval 模式）")
+    repeat_kind: str = Field(default="interval", description="interval = 每 N 分钟；daily = 每天定点")
+    daily_time: str = Field(default="", max_length=5, description="daily 模式的定点时刻 HH:MM（本机时区）")
+    total_runs: int = Field(default=0, ge=0, le=365, description="自动执行次数上限；0 = 不限，7 = 连续 7 次")
     send_window: str = Field(default="", max_length=64, description="发送时间窗，如 09:00-22:00；空 = 不限")
-    start_in_minutes: int = Field(default=0, ge=0, le=1440, description="多久后跑第一次；0 = 立刻")
+    start_in_minutes: int = Field(default=0, ge=0, le=1440, description="多久后跑第一次；0 = 立刻（daily 模式按最近一次定点）")
     enabled: bool = Field(default=True, description="建好就启用")
     payload: Dict[str, Any] = Field(default_factory=dict, description="对应动作的请求体")
 
@@ -616,14 +702,60 @@ class ScheduleCreateRequest(BaseModel):
             raise ValueError(f"不支持定时的动作：{value}（可选：{'、'.join(SCHEDULE_ACTIONS)}）")
         return action
 
+    @field_validator("repeat_kind")
+    @classmethod
+    def _check_repeat_kind(cls, value: str) -> str:
+        kind = (value or "interval").strip()
+        if kind not in SCHEDULE_REPEAT_KINDS:
+            raise ValueError(f"不支持的重复方式：{value}（可选：{'、'.join(SCHEDULE_REPEAT_KINDS)}）")
+        return kind
+
+    @model_validator(mode="after")
+    def _check_daily_time(self):
+        self.daily_time = (self.daily_time or "").strip()
+        if self.repeat_kind == "daily" and not _DAILY_TIME_RE.match(self.daily_time):
+            raise ValueError("repeat_kind=daily 时必须给 HH:MM 格式的 daily_time，例如 10:00")
+        if self.daily_time and not _DAILY_TIME_RE.match(self.daily_time):
+            raise ValueError("daily_time 格式应为 HH:MM，例如 10:00")
+        return self
+
 
 class ScheduleUpdateRequest(BaseModel):
     """改计划：只动节奏与开关。改内容（目标 / 文案）请删了重建，避免半新半旧。"""
 
     name: Optional[str] = Field(default=None, max_length=64)
     interval_minutes: Optional[int] = Field(default=None, ge=1, le=1440)
+    repeat_kind: Optional[str] = Field(default=None, description="interval | daily")
+    daily_time: Optional[str] = Field(default=None, max_length=5, description="daily 模式的定点时刻 HH:MM")
+    total_runs: Optional[int] = Field(default=None, ge=0, le=365)
     send_window: Optional[str] = Field(default=None, max_length=64)
     enabled: Optional[bool] = None
+
+    @field_validator("repeat_kind")
+    @classmethod
+    def _check_repeat_kind(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        kind = value.strip()
+        if kind not in SCHEDULE_REPEAT_KINDS:
+            raise ValueError(f"不支持的重复方式：{value}（可选：{'、'.join(SCHEDULE_REPEAT_KINDS)}）")
+        return kind
+
+    @field_validator("daily_time")
+    @classmethod
+    def _check_daily_time(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if cleaned and not _DAILY_TIME_RE.match(cleaned):
+            raise ValueError("daily_time 格式应为 HH:MM，例如 10:00")
+        return cleaned
+
+    @model_validator(mode="after")
+    def _require_daily_time(self):
+        if self.repeat_kind == "daily" and not (self.daily_time or "").strip():
+            raise ValueError("切到 daily 时必须同时给 daily_time，例如 10:00")
+        return self
 
 
 class ScheduleOut(ORMModel):
@@ -634,6 +766,10 @@ class ScheduleOut(ORMModel):
     #: 从 payload 里提炼的一行人话（给列表直接显示，不用前端自己解析）
     target_summary: str = ""
     interval_minutes: int
+    repeat_kind: str = "interval"
+    daily_time: str = ""
+    total_runs: int = 0
+    scheduled_runs: int = 0
     send_window: str = ""
     enabled: bool
     next_run_at: datetime

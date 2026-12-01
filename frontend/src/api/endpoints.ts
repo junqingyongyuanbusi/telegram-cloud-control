@@ -63,9 +63,13 @@ import type {
   LeaveGroupRequest,
   LoginStartRequest,
   LoginState,
+  MaterialImportResult,
   MaterialKind,
   MaterialListResponse,
+  MaterialNameGroup,
   MaterialOut,
+  MaterialCoverageOut,
+  MaterialCoverageRequest,
   MaterialSendRequest,
   LoginStepResponse,
   QrLoginStartRequest,
@@ -537,6 +541,9 @@ export const campaignApi = {
   bulkPm: (payload: BulkPmRequest) => api.post<BulkResultOut>('/api/campaigns/bulk-pm', payload),
   groupBroadcast: (payload: GroupBroadcastRequest) => api.post<BulkResultOut>('/api/campaigns/group-broadcast', payload),
   materialSend: (payload: MaterialSendRequest) => api.post<BulkResultOut>('/api/campaigns/material-send', payload),
+  /** 素材群发前预览：每个目标群有几个号在、能不能发言 */
+  materialCoverage: (payload: MaterialCoverageRequest) =>
+    api.post<MaterialCoverageOut>('/api/campaigns/material-send/coverage', payload),
   joinGroup: (payload: JoinGroupRequest) => api.post<BulkResultOut>('/api/campaigns/join-group', payload),
   /** 加群群发：一个号一条任务，号内逐群「加群 → 过验证 → 发内容」 */
   joinAndSend: (payload: JoinAndSendRequest) => api.post<BulkResultOut>('/api/campaigns/join-and-send', payload),
@@ -556,8 +563,13 @@ export const campaignApi = {
 export const materialApi = {
   list: (query?: { kind?: MaterialKind | ''; q?: string; page?: number; page_size?: number }) =>
     api.get<MaterialListResponse>('/api/materials', { ...query }),
+  /** 同名素材池（按名称精确分组），给「按名称成组」选材用 */
+  nameGroups: (query?: { kind?: MaterialKind | ''; q?: string }) =>
+    api.get<MaterialNameGroup[]>('/api/materials/name-groups', { ...query }),
   create: (payload: { name: string; text?: string | null }) =>
     api.post<MaterialOut>('/api/materials', { ...payload, kind: 'text' }),
+  importPaste: (content: string) =>
+    api.post<MaterialImportResult>('/api/materials/import', { content }),
   upload: (name: string, file: File, caption?: string) => {
     const form = new FormData();
     form.append('file', file);

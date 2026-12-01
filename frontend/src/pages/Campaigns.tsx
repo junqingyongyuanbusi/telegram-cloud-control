@@ -5,7 +5,7 @@
  * 其余动作（批量私信 / 退群 / 强拉 / 批量改资料 / 吵群 / 拟人发言）保留代码但不在 UI 露出。
  * 提交后后端按「一号一任务」入队，结果弹窗复用 BulkResultModal；执行进度看「批次进度」。
  */
-import { useEffect, useState } from 'react';
+import { createContext, useContext, useEffect, useState } from 'react';
 import { Navigate, useLocation, useNavigate, useParams } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import {
@@ -15,7 +15,6 @@ import {
   Form,
   Input,
   InputNumber,
-  Modal,
   Segmented,
   Select,
   Space,
@@ -25,13 +24,13 @@ import {
   Typography,
   Upload,
   Checkbox,
-  Empty,
   Tooltip,
 } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import {
-  CheckSquareOutlined,
   DeleteOutlined,
+  FileTextOutlined,
+  ImportOutlined,
   InboxOutlined,
   PlusOutlined,
   ReloadOutlined,
@@ -42,21 +41,20 @@ import BulkResultModal from '../features/accounts/BulkResultModal';
 import AccountPickerModal from '../components/AccountPickerModal';
 import MaterialThumb from '../features/materials/MaterialThumb';
 import MaterialPicker from '../features/materials/MaterialSelect';
-import { PageContainer, StatusBadge, TaskStatusTag } from '../components';
+import GroupIntelPickerButton from '../features/group/GroupIntelPicker';
+import { DetailDrawer, PageContainer, StatusBadge, TaskStatusTag } from '../components';
 import {
   accountApi,
   botApi,
   campaignApi,
   campaignScheduleApi,
   groupApi,
-  groupIntelApi,
   materialApi,
 } from '../api/endpoints';
-import { useAsyncData } from '../hooks/useAsyncData';
+import { useAsyncData, useInterval } from '../hooks/useAsyncData';
 import { isEnglish, resolveEnumLabel } from '../i18n';
 import { notifySuccess, toast } from '../utils/feedback';
 import { formatNumber, formatTime } from '../utils/format';
-import { languageLabel, languageOptions } from '../utils/region';
 import type {
   AccountOut,
   AccountStatus,
@@ -68,10 +66,11 @@ import type {
   CampaignScheduleOut,
   ForceAddRequest,
   GroupBroadcastRequest,
-  GroupProfileOut,
   JoinAndSendRequest,
   JoinGroupRequest,
   LeaveGroupRequest,
+  MaterialCoverageOut,
+  MaterialCoverageRequest,
   MaterialKind,
   MaterialOut,
   MaterialSendRequest,
@@ -91,6 +90,9 @@ interface ScopeState {
   ids?: string[];
   limit: number;
 }
+
+/** 当前表单选的账号范围：子组件（如覆盖预览）要拿它去问后端，不必层层传 prop */
+const ScopeContext = createContext<ScopeState | null>(null);
 
 const KIND_COLORS: Record<MaterialKind, string> = {
   text: 'blue',
@@ -171,13 +173,7 @@ function ScopeFields({ value, onChange }: { value: ScopeState; onChange: (next: 
 
 /** 可选素材选择：把素材库里的图片/视频/文档配在文本一起发（批量私信 / 群发共用） */
 function MaterialPickField() {
-  const { t, i18n } = useTranslation('campaigns');
-  const materials = useAsyncData(() => materialApi.list({ page: 1, page_size: 100 }), [], { immediate: false });
-  useEffect(() => {
-    void materials.reload();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-  const en = isEnglish(i18n.language);
+  const { t } = useTranslation('campaigns');
   return (
     <Form.Item
       // 必须由 Form.Item 注册字段：onFinish 的 values 只包含已注册字段，
@@ -187,23 +183,37 @@ function MaterialPickField() {
       className="tg-pm-material"
       tooltip={t('materialPick.tooltip')}
     >
-      <Select
-        allowClear
-        // 宽度交给卡片（原先写死 320，比 span3 卡片的内容区还宽，会撑破边框）
-        style={{ width: '100%' }}
-        placeholder={t('materialPick.placeholder')}
-        loading={materials.loading}
-        options={(materials.data?.items ?? []).map((item) => {
-          const kindLabel = en
-            ? t(`materialKind.${item.kind}`, { defaultValue: item.kind_label || item.kind })
-            : item.kind_label || t(`materialKind.${item.kind}`, { defaultValue: item.kind });
-          return {
-            value: item.id,
-            label: `[${kindLabel}] ${item.name}`,
-          };
-        })}
-      />
+      <MaterialPicker style={{ width: '100%' }} placeholder={t('materialPick.placeholder')} />
     </Form.Item>
+  );
+}
+
+/** 同名素材池选择：素材名可重复（007456 有 12 条），按名称选池、每次执行轮发一条 */
+function MaterialGroupSelect({ value, onChange }: { value?: string; onChange?: (value?: string) => void }) {
+  const { t } = useTranslation('campaigns');
+  const groups = useAsyncData(() => materialApi.nameGroups(), []);
+  const options = (groups.data ?? []).map((row) => ({
+    value: row.name,
+    // 数量与编号范围都用上：007456 和 007457 摆在一起也一眼分得开
+    label: t('materialSend.groupOptionLabel', {
+      name: row.name,
+      count: row.count,
+      min: row.seq_min,
+      max: row.seq_max,
+    }),
+  }));
+  return (
+    <Select
+      showSearch
+      allowClear
+      optionFilterProp="label"
+      style={{ width: '100%' }}
+      loading={groups.loading}
+      value={value}
+      options={options}
+      placeholder={t('materialSend.groupPlaceholder')}
+      onChange={(next) => onChange?.(next)}
+    />
   );
 }
 
@@ -225,14 +235,82 @@ function splitField(value?: unknown): string[] {
     .filter(Boolean);
 }
 
+/** 素材群发前预览：每个目标群有几个号在、能不能发言。只读，不发消息。 */
+function CoveragePreview() {
+  const { t } = useTranslation('campaigns');
+  const scope = useContext(ScopeContext);
+  const watched = Form.useWatch<string>('targets');
+  const [rows, setRows] = useState<MaterialCoverageOut | null>(null);
+  const [loading, setLoading] = useState(false);
+  const targets = splitField(watched);
+
+  const preview = async () => {
+    if (!scope) return;
+    if (!targets.length) {
+      toast.warning(t('materialSend.coverageEmpty'));
+      return;
+    }
+    setLoading(true);
+    try {
+      const payload: MaterialCoverageRequest = { ...scopePayload(scope), targets };
+      setRows(await campaignApi.materialCoverage(payload));
+    } catch {
+      /* client 已统一提示 */
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  return (
+    <div className="tg-coverage">
+      <Button size="small" onClick={() => void preview()} loading={loading}>
+        {t('materialSend.coverageButton')}
+      </Button>
+      {rows ? (
+        <div className="tg-coverage-list">
+          <span className="tg-coverage-summary">
+            {t('materialSend.coverageSummary', {
+              accounts: rows.total_accounts,
+              groups: rows.targets.length,
+            })}
+          </span>
+          {rows.targets.map((row) => (
+            <Tag
+              key={row.target}
+              color={row.member_count > 0 ? 'green' : row.joinable ? 'gold' : 'red'}
+            >
+              {row.target} ·{' '}
+              {row.member_count > 0
+                ? t('materialSend.coverageMembers', { members: row.member_count })
+                : row.joinable
+                  ? t('materialSend.coverageJoinable')
+                  : t('materialSend.coverageNoJoin')}
+            </Tag>
+          ))}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
 // ---------------------------------------------------------------- 素材库
 
 function MaterialsTab() {
   const { t, i18n } = useTranslation(['campaigns', 'common']);
-  const materials = useAsyncData(() => materialApi.list({ page: 1, page_size: 100 }), []);
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(50);
+  const materials = useAsyncData(() => materialApi.list({ page, page_size: pageSize }), [page, pageSize]);
   const [name, setName] = useState('');
   const [text, setText] = useState('');
   const [creating, setCreating] = useState(false);
+  const [paste, setPaste] = useState('');
+  const [importing, setImporting] = useState(false);
+
+  /** 增删后的刷新：页码变了交给 useAsyncData 的依赖重新取数，没变就原地刷新 */
+  const refresh = (targetPage = page) => {
+    if (targetPage !== page) setPage(targetPage);
+    else void materials.reload();
+  };
 
   const createText = async () => {
     if (!name.trim()) {
@@ -245,7 +323,7 @@ function MaterialsTab() {
       notifySuccess(t('campaigns:materials.textSaved'));
       setName('');
       setText('');
-      void materials.reload();
+      refresh();
     } catch {
       /* client 已统一提示 */
     } finally {
@@ -253,14 +331,51 @@ function MaterialsTab() {
     }
   };
 
+  const importPaste = async () => {
+    if (!paste.trim()) {
+      toast.warning(t('campaigns:materials.pasteRequired'));
+      return;
+    }
+    setImporting(true);
+    try {
+      const res = await materialApi.importPaste(paste);
+      notifySuccess(t('campaigns:materials.imported', { created: res.created, skipped: res.skipped }));
+      setPaste('');
+      // 导入按名称排序落在前面，回到第一页才能看到结果
+      refresh(1);
+    } catch {
+      /* client 已统一提示 */
+    } finally {
+      setImporting(false);
+    }
+  };
+
+  /** 读入纯文本文件到粘贴框，确认内容后再点「导入」 */
+  const loadImportFile = async (file: File) => {
+    try {
+      setPaste(await file.text());
+    } catch {
+      toast.error(t('campaigns:materials.importFileFailed'));
+    }
+    return Upload.LIST_IGNORE;
+  };
+
   const remove = async (material: MaterialOut) => {
     await materialApi.remove(material.id);
     notifySuccess(t('campaigns:materials.deleted'));
-    void materials.reload();
+    // 删掉本页最后一条时退回上一页，避免停在空页
+    const lastOnPage = (materials.data?.items.length ?? 0) === 1 && page > 1;
+    refresh(lastOnPage ? page - 1 : page);
   };
 
   const en = isEnglish(i18n.language);
   const columns: ColumnsType<MaterialOut> = [
+    {
+      title: t('campaigns:materials.colSeq'),
+      dataIndex: 'seq',
+      width: 72,
+      render: (seq: number) => (seq > 0 ? seq : <span className="tg-muted">—</span>),
+    },
     {
       title: t('campaigns:materials.colPreview'),
       dataIndex: 'id',
@@ -314,6 +429,26 @@ function MaterialsTab() {
 
   return (
     <div className="tg-stack" style={{ gap: 'var(--tg-space-lg)' }}>
+      <Card size="small" title={t('campaigns:materials.importTitle')}>
+        <Space direction="vertical" style={{ width: '100%' }}>
+          <Input.TextArea
+            placeholder={t('campaigns:materials.importPlaceholder')}
+            value={paste}
+            onChange={(event) => setPaste(event.target.value)}
+            autoSize={{ minRows: 6, maxRows: 14 }}
+            style={{ fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace' }}
+          />
+          <Space>
+            <Button type="primary" icon={<ImportOutlined />} loading={importing} onClick={() => void importPaste()}>
+              {t('campaigns:materials.importButton')}
+            </Button>
+            <Upload accept=".txt,.csv,text/plain" showUploadList={false} beforeUpload={(file) => loadImportFile(file)}>
+              <Button icon={<FileTextOutlined />}>{t('campaigns:materials.importFile')}</Button>
+            </Upload>
+            <span className="tg-muted">{t('campaigns:materials.importHint')}</span>
+          </Space>
+        </Space>
+      </Card>
       <Card size="small" title={t('campaigns:materials.createTextTitle')}>
         <Space.Compact style={{ width: '100%' }}>
           <Input
@@ -343,7 +478,7 @@ function MaterialsTab() {
             try {
               await materialApi.upload(baseName, file);
               notifySuccess(t('campaigns:materials.uploaded', { name: baseName }));
-              void materials.reload();
+              refresh();
             } catch {
               /* client 已统一提示 */
             }
@@ -362,7 +497,19 @@ function MaterialsTab() {
         columns={columns}
         dataSource={materials.data?.items ?? []}
         loading={materials.loading}
-        pagination={false}
+        pagination={{
+          current: page,
+          pageSize,
+          total: materials.data?.total ?? 0,
+          size: 'small',
+          showSizeChanger: true,
+          pageSizeOptions: ['20', '50', '100', '200'],
+          showTotal: (total) => t('common:totalItems', { count: total }),
+          onChange: (nextPage, nextSize) => {
+            setPage(nextPage);
+            setPageSize(nextSize);
+          },
+        }}
       />
     </div>
   );
@@ -370,46 +517,51 @@ function MaterialsTab() {
 
 // ---------------------------------------------------------------- 素材下拉
 
-function MaterialSelect(props: { value?: string; onChange?: (value: string) => void }) {
-  const { t, i18n } = useTranslation('campaigns');
-  const materials = useAsyncData(() => materialApi.list({ page: 1, page_size: 100 }), []);
-  const en = isEnglish(i18n.language);
-  return (
-    <Select
-      {...props}
-      placeholder={t('materialSelect.placeholder')}
-      loading={materials.loading}
-      options={(materials.data?.items ?? []).map((item) => {
-        const kindLabel = en
-          ? t(`materialKind.${item.kind}`, { defaultValue: item.kind_label || item.kind })
-          : item.kind_label || t(`materialKind.${item.kind}`, { defaultValue: item.kind });
-        return {
-          label: t('materialSelect.optionLabel', { name: item.name, kind: kindLabel }),
-          value: item.id,
-        };
-      })}
-    />
-  );
-}
-
 // ---------------------------------------------------------------- 批次进度
 
 function BatchesTab() {
   const { t } = useTranslation(['campaigns', 'common', 'enums']);
   const batches = useAsyncData(() => campaignApi.batches({ page: 1, page_size: 50 }), []);
+  const [detailId, setDetailId] = useState<UUID | null>(null);
   const [detail, setDetail] = useState<CampaignBatchOut | null>(null);
+  const [detailError, setDetailError] = useState<string | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
 
-  const openDetail = async (batchId: UUID) => {
-    setDetailLoading(true);
+  // 详情走右侧抽屉。之前是挂在 20 行表格下面的卡片，点「详情」后落在可视区外，看着像没反应。
+  const fetchDetail = async (batchId: UUID, silent = false) => {
+    if (!silent) {
+      setDetailLoading(true);
+      setDetailError(null);
+      setDetail(null);
+    }
     try {
       setDetail(await campaignApi.batch(batchId));
-    } catch {
-      /* client 已统一提示 */
+      if (silent) setDetailError(null);
+    } catch (err) {
+      if (!silent) setDetailError(err instanceof Error ? err.message : String(err));
     } finally {
-      setDetailLoading(false);
+      if (!silent) setDetailLoading(false);
     }
   };
+
+  const openDetail = async (batchId: UUID) => {
+    setDetailId(batchId);
+    await fetchDetail(batchId);
+  };
+
+  const closeDetail = () => {
+    setDetailId(null);
+    setDetail(null);
+    setDetailError(null);
+  };
+
+  // 抽屉开着且还有任务在排队 / 执行时自动刷新，用户不用手动点
+  const detailActive = Boolean(
+    detail && (detail.counts?.running || detail.counts?.pending || detail.counts?.pending_confirmation),
+  );
+  useInterval(() => {
+    if (detailId) void fetchDetail(detailId, true);
+  }, detailActive ? 3000 : null);
 
   const cancel = async (batchId: UUID) => {
     const res = await campaignApi.cancelBatch(batchId);
@@ -496,7 +648,11 @@ function BatchesTab() {
       width: 160,
       render: (_, record) => (
         <Space>
-          <Button size="small" loading={detailLoading} onClick={() => void openDetail(record.batch_id)}>
+          <Button
+            size="small"
+            loading={detailLoading && detailId === record.batch_id}
+            onClick={() => void openDetail(record.batch_id)}
+          >
             {t('campaigns:batches.detail')}
           </Button>
           <Button size="small" danger onClick={() => void cancel(record.batch_id)}>
@@ -523,20 +679,29 @@ function BatchesTab() {
         loading={batches.loading}
         pagination={{ pageSize: 20, size: 'small', showTotal: (total) => t('campaigns:batches.totalBatches', { total }) }}
       />
-      {detail ? (
-        <Card
-          size="small"
-          title={t('campaigns:batches.detailTitle', {
-            batchId: detail.batch_id,
-            createdAt: formatTime(detail.created_at ?? ''),
-            total: detail.total,
-          })}
-          extra={
-            <Button size="small" danger onClick={() => void cancel(detail.batch_id)}>
-              {t('campaigns:batches.cancelIncomplete')}
-            </Button>
-          }
-        >
+      <DetailDrawer
+        open={detailId !== null}
+        onClose={closeDetail}
+        width={980}
+        title={
+          detail
+            ? t('campaigns:batches.detailTitle', {
+                batchId: detail.batch_id,
+                createdAt: formatTime(detail.created_at ?? ''),
+                total: detail.total,
+              })
+            : t('campaigns:batches.detail')
+        }
+        loading={detailLoading}
+        error={detailError}
+        onRetry={() => (detailId ? void openDetail(detailId) : undefined)}
+        extra={
+          <Button size="small" danger onClick={() => (detailId ? void cancel(detailId) : undefined)}>
+            {t('campaigns:batches.cancelIncomplete')}
+          </Button>
+        }
+      >
+        {detail ? (
           <Table<CampaignBatchItem>
             size="small"
             rowKey="task_id"
@@ -580,8 +745,8 @@ function BatchesTab() {
               ),
             }}
           />
-        </Card>
-      ) : null}
+        ) : null}
+      </DetailDrawer>
     </div>
   );
 }
@@ -618,28 +783,6 @@ function JoinAndSendTab({ initialTargets = [] }: { initialTargets?: string[] }) 
   // 提交后的批次进度：同一张账号表直接显示，每 4 秒刷新一次
   const [batchId, setBatchId] = useState<string | null>(null);
   const [batch, setBatch] = useState<CampaignBatchOut | null>(null);
-  // 群情报选群弹窗
-  const [pickerOpen, setPickerOpen] = useState(false);
-  const [groupKeyword, setGroupKeyword] = useState('');
-  const [groupLanguage, setGroupLanguage] = useState<string | undefined>(undefined);
-  const [groupPage, setGroupPage] = useState(1);
-  const [pickingAll, setPickingAll] = useState(false);
-  // 跨分页保留选择：tg_chat_id → 可直接使用的链接（邀请链接优先，公开群用 @用户名）
-  const [pickedGroups, setPickedGroups] = useState<Record<string, string>>({});
-
-  const groups = useAsyncData(
-    () =>
-      pickerOpen
-        ? groupIntelApi.profiles({
-            q: groupKeyword || undefined,
-            speakable: true,
-            language: groupLanguage,
-            page: groupPage,
-            page_size: 20,
-          })
-        : Promise.resolve(null),
-    [pickerOpen, groupKeyword, groupLanguage, groupPage],
-  );
 
   useEffect(() => {
     if (selected === null && accounts.data) {
@@ -763,114 +906,6 @@ function JoinAndSendTab({ initialTargets = [] }: { initialTargets?: string[] }) 
     },
   ];
 
-  const groupColumns: ColumnsType<GroupProfileOut> = [
-    {
-      title: t('campaigns:joinAndSend.colGroupName'),
-      dataIndex: 'title',
-      render: (value: string, record) => (
-        <span className="tg-stack" style={{ gap: 2 }}>
-          <span>{value || t('campaigns:joinAndSend.unnamedGroup')}</span>
-          <span className="tg-muted" style={{ fontSize: 'var(--tg-font-size-xs)' }}>
-            {record.username ? `@${record.username}` : record.tg_chat_id}
-          </span>
-        </span>
-      ),
-    },
-    {
-      title: t('campaigns:joinAndSend.colLanguage'),
-      dataIndex: 'language',
-      width: 90,
-      render: (value: string | null) =>
-        value ? (
-          <Tooltip title={languageLabel(value)}>
-            <span>{value}</span>
-          </Tooltip>
-        ) : (
-          <span className="tg-muted">—</span>
-        ),
-    },
-    {
-      title: t('campaigns:joinAndSend.colMembers'),
-      dataIndex: 'member_count',
-      width: 90,
-      render: (value: number | null) => (value ? formatNumber(value) : '—'),
-    },
-    {
-      title: t('campaigns:joinAndSend.colSpeak'),
-      dataIndex: 'send_permission',
-      width: 90,
-      render: (value: string | null) =>
-        value === 'open' ? (
-          <Tag color="green">{t('campaigns:joinAndSend.speakOpen')}</Tag>
-        ) : (
-          <Tag>
-            {value === 'restricted'
-              ? t('campaigns:joinAndSend.speakRestricted')
-              : t('campaigns:joinAndSend.speakUnverified')}
-          </Tag>
-        ),
-    },
-  ];
-
-  const groupLinkOf = (item: GroupProfileOut) =>
-    item.invite_link || (item.username ? `@${item.username}` : '');
-
-  // 全选当前筛选结果：表格是服务端分页，表头勾选只覆盖当前这 20 条；
-  // 这里按同一组筛选条件把所有分页取回来（每页 200，后端上限）再整体选中。
-  const pickAllFilteredGroups = async () => {
-    setPickingAll(true);
-    try {
-      const next: Record<string, string> = {};
-      for (let pageNo = 1; ; pageNo += 1) {
-        const res = await groupIntelApi.profiles({
-          q: groupKeyword || undefined,
-          speakable: true,
-          language: groupLanguage,
-          page: pageNo,
-          page_size: 200,
-        });
-        for (const item of res.items) {
-          const link = groupLinkOf(item);
-          if (link) next[String(item.tg_chat_id)] = link;
-        }
-        if (!res.items.length || pageNo * 200 >= res.total) break;
-      }
-      setPickedGroups(next);
-      if (!Object.keys(next).length) {
-        toast.warning(t('campaigns:joinAndSend.pickerSelectAllEmpty'));
-      }
-    } catch {
-      /* client 已统一提示 */
-    } finally {
-      setPickingAll(false);
-    }
-  };
-
-  const onPickGroups = (keys: string[]) => {
-    const next = { ...pickedGroups };
-    // 当前页先按本次勾选覆盖，其他页已选的保留
-    (groups.data?.items ?? []).forEach((item) => {
-      const key = String(item.tg_chat_id);
-      if (keys.includes(key)) {
-        next[key] = groupLinkOf(item);
-      } else {
-        delete next[key];
-      }
-    });
-    setPickedGroups(next);
-  };
-
-  const applyPickedGroups = () => {
-    const links = Object.values(pickedGroups).filter((link): link is string => Boolean(link));
-    if (!links.length) {
-      toast.warning(t('campaigns:joinAndSend.warnNoLink'));
-      return;
-    }
-    const merged = Array.from(new Set([...splitField(form.getFieldValue('targets')), ...links]));
-    form.setFieldValue('targets', merged.join('\n'));
-    setPickedGroups({});
-    setPickerOpen(false);
-  };
 
   const onFinish = async (values: Record<string, unknown>) => {
     if (!autoAccounts && !picked.length) {
@@ -990,12 +1025,7 @@ function JoinAndSendTab({ initialTargets = [] }: { initialTargets?: string[] }) 
               </div>
               <div>
                 <div className="tg-form-group-title">{t('campaigns:joinAndSend.targetGroups')}</div>
-                <Space wrap style={{ marginBottom: 'var(--tg-space-sm)' }}>
-                  <Button size="small" icon={<PlusOutlined />} onClick={() => setPickerOpen(true)}>
-                    {t('campaigns:joinAndSend.pickFromIntel')}
-                  </Button>
-                  <span className="tg-muted">{t('campaigns:joinAndSend.onePerLineLimit')}</span>
-                </Space>
+                <GroupIntelPickerButton />
                 <Form.Item name="targets" rules={[{ required: true, message: t('campaigns:joinAndSend.targetsRequired') }]}>
                   <Input.TextArea
                     placeholder={'https://t.me/+AbCdEf123456\n@public_group\nt.me/another_group'}
@@ -1194,78 +1224,6 @@ function JoinAndSendTab({ initialTargets = [] }: { initialTargets?: string[] }) 
         </footer>
       </Form>
 
-      <Modal
-        open={pickerOpen}
-        title={t('campaigns:joinAndSend.pickerModalTitle')}
-        width={820}
-        okText={t('campaigns:joinAndSend.pickerModalOk', { count: Object.keys(pickedGroups).length })}
-        okButtonProps={{ disabled: !Object.keys(pickedGroups).length }}
-        onOk={applyPickedGroups}
-        onCancel={() => {
-          setPickerOpen(false);
-          setPickedGroups({});
-        }}
-      >
-        <Space wrap style={{ marginBottom: 'var(--tg-space-md)' }}>
-          <Input.Search
-            allowClear
-            placeholder={t('campaigns:joinAndSend.pickerSearchPlaceholder')}
-            style={{ width: 300 }}
-            onSearch={(value) => {
-              setGroupPage(1);
-              setGroupKeyword(value);
-            }}
-          />
-          <Select
-            allowClear
-            value={groupLanguage}
-            placeholder={t('campaigns:joinAndSend.pickerLanguage')}
-            style={{ width: 170 }}
-            showSearch
-            optionFilterProp="label"
-            onChange={(value?: string) => {
-              setGroupLanguage(value);
-              setGroupPage(1);
-            }}
-            options={languageOptions(groups.data?.summary.languages, groupLanguage)}
-          />
-          <Button icon={<ReloadOutlined />} onClick={() => void groups.reload()}>
-            {t('common:refresh')}
-          </Button>
-          <Button
-            icon={<CheckSquareOutlined />}
-            loading={pickingAll}
-            onClick={() => void pickAllFilteredGroups()}
-          >
-            {t('campaigns:joinAndSend.pickerSelectAll', { count: groups.data?.total ?? 0 })}
-          </Button>
-          {Object.keys(pickedGroups).length ? (
-            <Button type="link" size="small" onClick={() => setPickedGroups({})}>
-              {t('campaigns:joinAndSend.pickerClearSelection')}
-            </Button>
-          ) : null}
-          <span className="tg-muted">{t('campaigns:joinAndSend.pickerHint')}</span>
-        </Space>
-        <Table<GroupProfileOut>
-          size="small"
-          rowKey={(record) => String(record.tg_chat_id)}
-          columns={groupColumns}
-          dataSource={groups.data?.items ?? []}
-          loading={groups.loading}
-          rowSelection={{
-            selectedRowKeys: Object.keys(pickedGroups),
-            onChange: (keys) => onPickGroups(keys.map(String)),
-            getCheckboxProps: (record) => ({ disabled: !groupLinkOf(record) }),
-          }}
-          pagination={{
-            current: groupPage,
-            pageSize: 20,
-            total: groups.data?.total ?? 0,
-            showSizeChanger: false,
-            onChange: (page) => setGroupPage(page),
-          }}
-        />
-      </Modal>
 
       <BulkResultModal open={!!result} result={result} onClose={() => setResult(null)} />
     </div>
@@ -1441,9 +1399,17 @@ function ActionTab({
         delete taskPayload.schedule_enabled;
         delete taskPayload.schedule_interval;
         delete taskPayload.schedule_window;
+        delete taskPayload.schedule_repeat;
+        delete taskPayload.schedule_daily_time;
+        delete taskPayload.schedule_total_runs;
+        const repeatKind = String(values.schedule_repeat ?? 'interval');
         await campaignScheduleApi.create({
           action: scheduleAction,
           interval_minutes: Number(values.schedule_interval ?? 30) || 30,
+          repeat_kind: repeatKind === 'daily' ? 'daily' : 'interval',
+          // 只给 daily 模式传时间；interval 模式留空，避免校验器互相干扰
+          daily_time: repeatKind === 'daily' ? String(values.schedule_daily_time ?? '').trim() : '',
+          total_runs: Number(values.schedule_total_runs ?? 0) || 0,
           send_window: String(values.schedule_window ?? '').trim(),
           start_in_minutes: 0,
           payload: taskPayload,
@@ -1474,7 +1440,9 @@ function ActionTab({
       </header>
 
       <Form form={form} layout="vertical" className="tg-action-form" initialValues={initialValues} onFinish={(values) => void onFinish(values)}>
-        <div className="tg-form-body">{children}</div>
+        <div className="tg-form-body">
+          <ScopeContext.Provider value={scope}>{children}</ScopeContext.Provider>
+        </div>
 
         {scheduleAction ? (
           <section className="tg-section">
@@ -1485,12 +1453,58 @@ function ActionTab({
                 {t('actionTab.scheduleSectionNote')}
               </span>
             </div>
-            <div className="tg-flex" style={{ gap: 'var(--tg-space-xl)', flexWrap: 'wrap', alignItems: 'flex-end' }}>
-              <Form.Item label={t('actionTab.scheduleEnabledLabel')} name="schedule_enabled" valuePropName="checked" initialValue={false}>
+            <div className="tg-schedule-grid">
+              <Form.Item
+                label={t('actionTab.scheduleEnabledLabel')}
+                name="schedule_enabled"
+                valuePropName="checked"
+                initialValue={false}
+                className="tg-field-switch"
+              >
                 <Switch />
               </Form.Item>
-              <Form.Item label={t('actionTab.scheduleIntervalLabel')} name="schedule_interval" initialValue={30}>
-                <InputNumber min={1} max={1440} style={{ width: 140 }} />
+              <Form.Item label={t('actionTab.scheduleRepeatLabel')} name="schedule_repeat" initialValue="interval">
+                <Segmented
+                  options={[
+                    { label: t('actionTab.repeatInterval'), value: 'interval' },
+                    { label: t('actionTab.repeatDaily'), value: 'daily' },
+                  ]}
+                />
+              </Form.Item>
+              <Form.Item
+                noStyle
+                shouldUpdate={(prev, next) => prev.schedule_repeat !== next.schedule_repeat}
+              >
+                {({ getFieldValue }) =>
+                  getFieldValue('schedule_repeat') === 'daily' ? (
+                    <Form.Item
+                      label={t('actionTab.scheduleDailyTimeLabel')}
+                      name="schedule_daily_time"
+                      initialValue="10:00"
+                      rules={[
+                        { required: true, message: t('actionTab.scheduleDailyTimeRequired') },
+                        {
+                          pattern: /^([01]\d|2[0-3]):[0-5]\d$/,
+                          message: t('actionTab.scheduleDailyTimeInvalid'),
+                        },
+                      ]}
+                    >
+                      <Input placeholder="10:00" style={{ width: 120 }} />
+                    </Form.Item>
+                  ) : (
+                    <Form.Item label={t('actionTab.scheduleIntervalLabel')} name="schedule_interval" initialValue={30}>
+                      <InputNumber min={1} max={1440} style={{ width: 140 }} />
+                    </Form.Item>
+                  )
+                }
+              </Form.Item>
+              <Form.Item
+                label={t('actionTab.scheduleTotalRunsLabel')}
+                name="schedule_total_runs"
+                initialValue={0}
+                tooltip={t('actionTab.scheduleTotalRunsTooltip')}
+              >
+                <InputNumber min={0} max={365} style={{ width: 140 }} />
               </Form.Item>
               <Form.Item
                 label={t('actionTab.scheduleWindowLabel')}
@@ -1723,13 +1737,16 @@ function SchedulePanel({ refreshKey = 0 }: { refreshKey?: number }) {
       </div>
 
       {rows.length === 0 ? (
-        <Empty
-          image={Empty.PRESENTED_IMAGE_SIMPLE}
-          description={t('campaigns:schedulePanel.empty')}
-        />
+        <div className="tg-empty-inline">
+          <InboxOutlined />
+          <span>{t('campaigns:schedulePanel.empty')}</span>
+        </div>
       ) : (
         <div className="tg-stack" style={{ gap: 'var(--tg-space-md)' }}>
-          {rows.map((row) => (
+          {rows.map((row) => {
+            // 「跑满自动停用」和「手动暂停」状态都是 enabled=false，分开显示
+            const finished = !row.enabled && row.total_runs > 0 && row.scheduled_runs >= row.total_runs;
+            return (
             <div
               key={row.id}
               className="tg-flex"
@@ -1743,17 +1760,34 @@ function SchedulePanel({ refreshKey = 0 }: { refreshKey?: number }) {
                 opacity: row.enabled ? 1 : 0.6,
               }}
             >
-              <Tag color={row.enabled ? 'green' : 'default'}>
-                {row.enabled ? t('campaigns:schedulePanel.statusActive') : t('campaigns:schedulePanel.statusPaused')}
+              <Tag color={finished ? 'blue' : row.enabled ? 'green' : 'default'}>
+                {finished
+                  ? t('campaigns:schedulePanel.statusDone')
+                  : row.enabled
+                    ? t('campaigns:schedulePanel.statusActive')
+                    : t('campaigns:schedulePanel.statusPaused')}
               </Tag>
               <span style={{ fontWeight: 'var(--tg-font-weight-medium)' }}>{row.name}</span>
               <span className="tg-muted">{resolveEnumLabel(`taskType.${row.action}`, row.action_label, row.action)}</span>
               <span className="tg-mono tg-muted">{row.target_summary}</span>
-              <span className="tg-muted">{t('campaigns:schedulePanel.everyMinutes', { minutes: row.interval_minutes })}</span>
+              <span className="tg-muted">
+                {row.repeat_kind === 'daily'
+                  ? t('campaigns:schedulePanel.dailyAt', { time: row.daily_time })
+                  : t('campaigns:schedulePanel.everyMinutes', { minutes: row.interval_minutes })}
+              </span>
               {row.send_window ? <span className="tg-muted">{t('campaigns:schedulePanel.window', { window: row.send_window })}</span> : null}
               <span className="tg-muted">
-                {t('campaigns:schedulePanel.nextRun', { time: formatTime(row.next_run_at) })}
-                {row.run_count ? t('campaigns:schedulePanel.runCountSuffix', { count: formatNumber(row.run_count) }) : ''}
+                {row.enabled
+                  ? t('campaigns:schedulePanel.nextRun', { time: formatTime(row.next_run_at) })
+                  : ''}
+                {row.total_runs > 0
+                  ? t('campaigns:schedulePanel.runProgressSuffix', {
+                      done: formatNumber(row.scheduled_runs),
+                      total: formatNumber(row.total_runs),
+                    })
+                  : row.run_count
+                    ? t('campaigns:schedulePanel.runCountSuffix', { count: formatNumber(row.run_count) })
+                    : ''}
               </span>
               {row.last_error ? (
                 <Tooltip title={row.last_error}>
@@ -1778,7 +1812,8 @@ function SchedulePanel({ refreshKey = 0 }: { refreshKey?: number }) {
                 />
               </Space>
             </div>
-          ))}
+            );
+          })}
         </div>
       )}
     </section>
@@ -1823,9 +1858,9 @@ export default function Campaigns() {
   // Bot 列表：私信 / 群发的「用 Bot 发送」通道要用
   const bots = useAsyncData(() => botApi.list(), []);
   const { section } = useParams<{ section: string }>();
-  // 触达中心当前只开放这 5 个页面；其余（批量私信 / 退群 / 强拉进群 / 批量改资料 /
+  // 触达中心当前只开放这 4 个页面；其余（批量私信 / 退群 / 强拉进群 / 批量改资料 /
   // 吵群 / 拟人发言）在 UI 隐藏，旧地址会被下面的 !current 判断重定向回素材库。
-  const VISIBLE_SECTIONS = new Set(['materials', 'join-send', 'batches']);
+  const VISIBLE_SECTIONS = new Set(['materials', 'material-send', 'join-send', 'batches']);
   const sections = [
     { key: 'materials', label: t('sections.materials'), children: <MaterialsTab /> },
     {
@@ -2095,60 +2130,132 @@ export default function Campaigns() {
         <ActionTab
           title={t('materialSend.title')}
           description={t('materialSend.description')}
-          buildPayload={(scope, values) => ({
-            ...scopePayload(scope),
-            material_id: String(values.material_id ?? ''),
-            target_group: String(values.target_group ?? '').trim() || null,
-            targets: splitField(values.targets).length ? splitField(values.targets) : null,
-            min_interval: Number(values.min_interval ?? 3),
-            max_interval: Number(values.max_interval ?? 8),
-            dispatch: String(values.dispatch ?? 'each'),
-            // 入群验证：佩奇(Cap)/NuoMi(Turnstile) 自动过，失败退群重进重试
-            auto_verify: values.auto_verify !== false,
-            verify_timeout: Number(values.verify_timeout ?? 150),
-            // 定时 / 定量 / 补号：之前只加了控件、没接到 payload，填了也不生效（本轮修）
-            send_window: String(values.send_window ?? '').trim(),
-            daily_quota: Number(values.daily_quota ?? 0),
-            auto_supply: Boolean(values.auto_supply),
-            // 内容形态：富文本 / 转发（可隐藏来源）
-            parse_mode: String(values.parse_mode ?? '').trim(),
-            forward_from_chat_id: values.forward_from_chat_id ?? null,
-            forward_from_message_id: values.forward_from_message_id ?? null,
-            drop_author: Boolean(values.drop_author),
-          })}
+          scheduleAction="material_send"
+          buildPayload={(scope, values) => {
+            // 两种选材方式只提交一个：具体某条 (material_id) / 按名称成组 (material_name)
+            const byGroup = String(values.material_mode ?? 'single') === 'group';
+            const materialId = byGroup ? '' : String(values.material_id ?? '').trim();
+            const materialName = byGroup ? String(values.material_name ?? '').trim() : '';
+            return {
+              ...scopePayload(scope),
+              ...(materialId ? { material_id: materialId } : {}),
+              ...(materialName ? { material_name: materialName } : {}),
+              targets: splitField(values.targets),
+              // 不在群的号先加群再发：邀请链接目标先加群，已在群里自动跳过
+              ensure_membership: Boolean(values.ensure_membership),
+              min_interval: Number(values.min_interval ?? 3),
+              max_interval: Number(values.max_interval ?? 8),
+              dispatch: String(values.dispatch ?? 'each'),
+              // 入群验证：佩奇(Cap)/NuoMi(Turnstile) 自动过，失败退群重进重试
+              auto_verify: values.auto_verify !== false,
+              verify_timeout: Number(values.verify_timeout ?? 150),
+              // 定时 / 定量 / 补号：之前只加了控件、没接到 payload，填了也不生效（本轮修）
+              send_window: String(values.send_window ?? '').trim(),
+              daily_quota: Number(values.daily_quota ?? 0),
+              auto_supply: Boolean(values.auto_supply),
+              // 内容形态：富文本 / 转发（可隐藏来源）
+              parse_mode: String(values.parse_mode ?? '').trim(),
+              forward_from_chat_id: values.forward_from_chat_id ?? null,
+              forward_from_message_id: values.forward_from_message_id ?? null,
+              drop_author: Boolean(values.drop_author),
+            };
+          }}
           submit={(payload) => campaignApi.materialSend(payload as unknown as MaterialSendRequest)}
         >
-          <Form.Item label={t('materialSend.materialLabel')} name="material_id" className="tg-field-line" rules={[{ required: true, message: t('materialSend.materialRequired') }]}>
-            <MaterialSelect />
-          </Form.Item>
-          <Form.Item label={t('materialSend.targetGroupLabel')} name="target_group" className="tg-field-line">
-            <Input placeholder={t('materialSend.targetGroupPlaceholder')} />
-          </Form.Item>
-          <Form.Item label={t('materialSend.targetsLabel')} name="targets" className="tg-field-line">
-            <Input.TextArea autoSize={{ minRows: 2, maxRows: 4 }} />
-          </Form.Item>
-          <Space wrap className="tg-mat-intervals">
-            <Form.Item label={t('materialSend.minInterval')} name="min_interval" initialValue={3}>
-              <InputNumber min={1} max={60} />
+          <div className="tg-form-group-title">{t('materialSend.groupSource')}</div>
+          <div className="tg-form-grid tg-mat-source">
+            <Form.Item
+              label={t('materialSend.sourceLabel')}
+              name="material_mode"
+              initialValue="single"
+              tooltip={t('materialSend.sourceTooltip')}
+            >
+              <Segmented
+                block
+                options={[
+                  { label: t('materialSend.sourceSingle'), value: 'single' },
+                  { label: t('materialSend.sourceGroup'), value: 'group' },
+                ]}
+              />
             </Form.Item>
-            <Form.Item label={t('materialSend.maxInterval')} name="max_interval" initialValue={8}>
-              <InputNumber min={1} max={120} />
+            <Form.Item
+              noStyle
+              shouldUpdate={(prev, next) => prev.material_mode !== next.material_mode}
+            >
+              {({ getFieldValue }) =>
+                getFieldValue('material_mode') === 'group' ? (
+                  <Form.Item
+                    label={t('materialSend.materialGroupLabel')}
+                    name="material_name"
+                    rules={[{ required: true, message: t('materialSend.materialGroupRequired') }]}
+                    tooltip={t('materialSend.materialGroupTooltip')}
+                  >
+                    <MaterialGroupSelect />
+                  </Form.Item>
+                ) : (
+                  <Form.Item
+                    label={t('materialSend.materialLabel')}
+                    name="material_id"
+                    rules={[{ required: true, message: t('materialSend.materialRequired') }]}
+                  >
+                    <MaterialPicker />
+                  </Form.Item>
+                )
+              }
             </Form.Item>
-          </Space>
+          </div>
+          <div className="tg-form-group-title">{t('materialSend.groupTarget')}</div>
           <Form.Item
-            label={t('materialSend.dispatchLabel')}
-            name="dispatch"
-            initialValue="each"
-            className="tg-mat-dispatch"
-            tooltip={t('materialSend.dispatchTooltip')}
+            label={t('materialSend.targetsLabel')}
+            name="targets"
+            className="tg-mat-targets-full"
+            rules={[{ required: true, whitespace: true, message: t('materialSend.targetsRequired') }]}
+            tooltip={t('materialSend.targetsTooltip')}
+            extra={
+              <>
+                <GroupIntelPickerButton />
+                <CoveragePreview />
+              </>
+            }
           >
-            <Segmented
-              options={[
-                { label: t('materialSend.dispatchEach'), value: 'each' },
-                { label: t('materialSend.dispatchRoundRobin'), value: 'round_robin' },
-              ]}
+            <Input.TextArea
+              placeholder={t('materialSend.targetsPlaceholder')}
+              autoSize={{ minRows: 3, maxRows: 6 }}
             />
           </Form.Item>
+          <Form.Item
+            label={t('materialSend.ensureMembershipLabel')}
+            name="ensure_membership"
+            valuePropName="checked"
+            initialValue={false}
+            className="tg-mat-join-missing"
+            tooltip={t('materialSend.ensureMembershipTooltip')}
+          >
+            <Switch />
+          </Form.Item>
+          <div className="tg-form-group-title">{t('materialSend.groupRhythm')}</div>
+          <div className="tg-form-grid tg-mat-rhythm">
+            <Form.Item label={t('materialSend.minInterval')} name="min_interval" initialValue={3}>
+              <InputNumber min={1} max={60} style={{ width: '100%' }} />
+            </Form.Item>
+            <Form.Item label={t('materialSend.maxInterval')} name="max_interval" initialValue={8}>
+              <InputNumber min={1} max={120} style={{ width: '100%' }} />
+            </Form.Item>
+            <Form.Item
+              label={t('materialSend.dispatchLabel')}
+              name="dispatch"
+              initialValue="each"
+              tooltip={t('materialSend.dispatchTooltip')}
+            >
+              <Segmented
+                block
+                options={[
+                  { label: t('materialSend.dispatchEach'), value: 'each' },
+                  { label: t('materialSend.dispatchRoundRobin'), value: 'round_robin' },
+                ]}
+              />
+            </Form.Item>
+          </div>
         </ActionTab>
       ),
     },

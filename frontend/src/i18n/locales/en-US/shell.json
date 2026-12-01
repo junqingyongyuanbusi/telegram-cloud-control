@@ -28,6 +28,8 @@
       "campaignsDesc": "Materials, join & send, and batch progress",
       "campaignsMaterials": "Materials",
       "campaignsMaterialsDesc": "Shared text and media materials for batch actions",
+      "campaignsMaterialSend": "Material Broadcast",
+      "campaignsMaterialSendDesc": "Send one material to many groups, rotate by name group, schedule daily",
       "campaignsJoinSend": "Join & Send",
       "campaignsJoinSendDesc": "Join, verify, and post group-by-group; one task per account",
       "campaignsBatches": "Batch Progress",

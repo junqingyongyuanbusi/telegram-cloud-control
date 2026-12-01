@@ -48,6 +48,7 @@ ACTION_LABELS = {
     "account.check": "账号检测",
     "account.update": "修改账号",
     "account.delete": "删除账号",
+    "material.import": "导入素材",
     "account.disable": "停用账号",
     "account.enable": "启用账号",
     "account.release_lease": "清除租约",

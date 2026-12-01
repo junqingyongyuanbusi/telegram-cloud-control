@@ -29,6 +29,14 @@ class CampaignSchedule(Base, TimestampMixin):
     payload: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
     #: 间隔（分钟）：跑完一次后顺延这么久
     interval_minutes: Mapped[int] = mapped_column(Integer, nullable=False, default=30)
+    #: 节奏：interval = 每 N 分钟；daily = 每天 daily_time 定点跑
+    repeat_kind: Mapped[str] = mapped_column(String(16), nullable=False, default="interval", server_default="interval")
+    #: daily 模式下的定点时刻，本机时区，格式 "HH:MM"（空 = 未启用 daily）
+    daily_time: Mapped[str] = mapped_column(String(5), nullable=False, default="", server_default="")
+    #: 自动执行次数上限，0 = 不限；例如 7 = 连续跑 7 次
+    total_runs: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    #: 已自动执行的次数（手动「立即执行」不计），用于轮发序号与是否跑满
+    scheduled_runs: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
     #: 发送时间窗，格式 "09:00-22:00"（与任务侧 send_window 同一语义，空 = 不限）
     send_window: Mapped[str] = mapped_column(String(64), nullable=False, default="")
     enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
