@@ -402,6 +402,11 @@
     "passwordRequired": "Please enter the 2FA password",
     "passwordExtra": "This account has two-step verification enabled. Enter the password to complete login.",
     "passwordPlaceholder": "2FA password",
+    "codeSentMessage": "Verification code sent. Enter the code you received.",
+    "passwordRequiredMessage": "Code verified. Two-step verification is enabled; enter your 2FA password.",
+    "doneMessage": "Login completed. Session has been saved to the account.",
+    "taskFailed": "Login task failed. Please check the error and retry.",
+    "pollTimeout": "Timed out waiting for Worker. Check the Tasks page or retry.",
     "doneTip": "Session encrypted and saved to tg_accounts.session_enc. Run Check Account to verify connectivity."
   },
   "qrLogin": {

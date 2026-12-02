@@ -1,7 +1,7 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Alert, Button, Form, Input, Modal, Select, Steps, Typography } from 'antd';
 import { useTranslation } from 'react-i18next';
-import { accountLoginApi } from '../api/endpoints';
+import { accountLoginApi, taskApi } from '../api/endpoints';
 import { ApiError } from '../api/client';
 import type { AccountOut, GroupOut, LoginStep, LoginStepResponse, ProxyOut } from '../api/types';
 
@@ -23,15 +23,32 @@ interface StartForm {
   proxy_id?: string;
 }
 
+interface LoginTaskResult {
+  step?: LoginStep;
+  delivery?: string | null;
+  next_type?: string | null;
+}
+
 const STEP_INDEX: Record<LoginStep, number> = {
   code_required: 1,
   password_required: 2,
   done: 3,
 };
 
+function parseLoginTaskResult(raw: unknown): LoginTaskResult {
+  if (!raw || typeof raw !== 'object') return {};
+  const obj = raw as Record<string, unknown>;
+  const step = obj.step;
+  return {
+    step: step === 'code_required' || step === 'password_required' || step === 'done' ? step : undefined,
+    delivery: typeof obj.delivery === 'string' ? obj.delivery : null,
+    next_type: typeof obj.next_type === 'string' ? obj.next_type : null,
+  };
+}
+
 /**
  * 单号登录向导：手机号 → 验证码 → 两步密码。
- * 三步都由 Worker 执行 Telethon 登录，这里只按 LoginStepResponse.step 推进。
+ * 每一步 API 只负责入队任务，页面轮询关联任务结果后才按 Worker 的真实结论推进步骤。
  */
 export function AccountLoginWizard({ open, account, groups, proxies, onCancel, onDone }: Props) {
   const { t } = useTranslation(['accounts', 'common']);
@@ -40,56 +57,136 @@ export function AccountLoginWizard({ open, account, groups, proxies, onCancel, o
   const [accountId, setAccountId] = useState<string | null>(account?.id ?? null);
   const [message, setMessage] = useState('');
   const [taskId, setTaskId] = useState<string | null>(null);
+  const [pendingTaskId, setPendingTaskId] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [delivery, setDelivery] = useState<string | null>(null);
   const [nextType, setNextType] = useState<string | null>(null);
-  const [stateEpoch, setStateEpoch] = useState(0);
+  const touchedRef = useRef(false);
+
+  const waiting = pendingTaskId !== null;
+  const busy = submitting || waiting;
 
   useEffect(() => {
     if (!open) return;
+    touchedRef.current = false;
     form.resetFields();
     setStep(0);
     setAccountId(account?.id ?? null);
     setMessage('');
     setTaskId(null);
+    setPendingTaskId(null);
     setError(null);
     setDelivery(null);
     setNextType(null);
-    setStateEpoch(0);
+
+    if (!account?.id) return;
+    let cancelled = false;
+    accountLoginApi
+      .state(account.id, true)
+      .then((state) => {
+        if (cancelled || touchedRef.current) return;
+        setDelivery(state.delivery || null);
+        setNextType(state.next_type || null);
+        if (state.step === 'password_required') {
+          setStep(STEP_INDEX.password_required);
+          setMessage(t('accounts:loginWizard.passwordRequiredMessage'));
+        } else if (state.step === 'code_required') {
+          setStep(STEP_INDEX.code_required);
+          setMessage(t('accounts:loginWizard.codeSentMessage'));
+        }
+      })
+      .catch(() => {
+        // 404 表示当前没有进行中的登录会话，正常从第 0 步开始
+      });
+    return () => {
+      cancelled = true;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, account?.id]);
 
-  // 等待输码时轮询：Telegram 到底把码发到了短信还是已登录客户端
+  // 轮询当前提交的登录任务，拿到 Worker 的真实结果后再推进到下一步或报具体错误
   useEffect(() => {
-    if (!open || step !== 1 || !accountId) return;
+    if (!open || !pendingTaskId) return;
     let stopped = false;
     let timer: ReturnType<typeof setTimeout> | null = null;
     let tries = 0;
+
     const poll = async () => {
       tries += 1;
       try {
-        const state = await accountLoginApi.state(accountId);
+        const task = await taskApi.get(pendingTaskId, { silent: true });
         if (stopped) return;
-        setDelivery(state.delivery || null);
-        setNextType(state.next_type || null);
-        if (state.delivery) return; // 已知投递方式，停止轮询
+
+        if (task.status === 'completed') {
+          const result = parseLoginTaskResult(task.result);
+          setPendingTaskId(null);
+          setError(null);
+          if (result.delivery) {
+            setDelivery(result.delivery);
+            setNextType(result.next_type || null);
+          }
+          if (result.step === 'done') {
+            setStep(STEP_INDEX.done);
+            setMessage(t('accounts:loginWizard.doneMessage'));
+            onDone();
+            return;
+          }
+          if (result.step === 'password_required') {
+            setStep(STEP_INDEX.password_required);
+            form.resetFields(['password']);
+            setMessage(t('accounts:loginWizard.passwordRequiredMessage'));
+            return;
+          }
+          if (result.step === 'code_required') {
+            setStep(STEP_INDEX.code_required);
+            form.resetFields(['code']);
+            setMessage(t('accounts:loginWizard.codeSentMessage'));
+            return;
+          }
+          return;
+        }
+
+        if (task.status === 'failed' || task.status === 'cancelled') {
+          setPendingTaskId(null);
+          setMessage('');
+          setError(task.error || t('accounts:loginWizard.taskFailed'));
+          return;
+        }
+
+        if (task.error) {
+          setMessage(task.error);
+        }
       } catch {
-        // Worker 可能还没把状态写进 Redis，继续重试
+        // 短暂网络波动，继续重试直到超时
       }
-      if (!stopped && tries < 20) timer = setTimeout(poll, 2500);
+
+      if (!stopped) {
+        if (tries >= 60) {
+          setPendingTaskId(null);
+          setError(t('accounts:loginWizard.pollTimeout'));
+          return;
+        }
+        timer = setTimeout(poll, tries < 10 ? 800 : 1500);
+      }
     };
-    timer = setTimeout(poll, 1000);
+
+    timer = setTimeout(poll, 400);
     return () => {
       stopped = true;
       if (timer) clearTimeout(timer);
     };
-  }, [open, step, accountId, stateEpoch]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, pendingTaskId]);
 
-  const applyStep = (res: LoginStepResponse) => {
+  const applyQueuedStep = (res: LoginStepResponse) => {
     setAccountId(res.account_id);
     setMessage(res.message || '');
     setTaskId(res.task_id ?? null);
+    if (res.task_id) {
+      setPendingTaskId(res.task_id);
+      return;
+    }
     setStep(STEP_INDEX[res.step] ?? 0);
     if (res.step === 'done') {
       onDone();
@@ -101,10 +198,13 @@ export function AccountLoginWizard({ open, account, groups, proxies, onCancel, o
   };
 
   const handleStart = async (values: StartForm) => {
+    touchedRef.current = true;
     setSubmitting(true);
     setError(null);
+    setDelivery(null);
+    setNextType(null);
     try {
-      applyStep(
+      applyQueuedStep(
         await accountLoginApi.start({
           phone: values.phone?.trim() || undefined,
           group_id: values.group_id || null,
@@ -122,14 +222,14 @@ export function AccountLoginWizard({ open, account, groups, proxies, onCancel, o
   // 同一 auth key 的 ResendCode 会被 Telegram 判为「方式已用尽」；
   // 重新发起登录会换新的 auth key 和新码，这是唯一可靠的重发方式。
   const handleResend = async () => {
-    if (!accountId) return;
+    if (!accountId || busy) return;
+    touchedRef.current = true;
     setSubmitting(true);
     setError(null);
     setDelivery(null);
     setNextType(null);
     try {
-      applyStep(await accountLoginApi.start({ account_id: accountId }));
-      setStateEpoch((n) => n + 1);
+      applyQueuedStep(await accountLoginApi.start({ account_id: accountId }));
     } catch (err) {
       fail(err);
     } finally {
@@ -139,10 +239,11 @@ export function AccountLoginWizard({ open, account, groups, proxies, onCancel, o
 
   const handleCode = async (values: { code: string }) => {
     if (!accountId) return;
+    touchedRef.current = true;
     setSubmitting(true);
     setError(null);
     try {
-      applyStep(await accountLoginApi.code(accountId, values.code.trim()));
+      applyQueuedStep(await accountLoginApi.code(accountId, values.code.trim()));
     } catch (err) {
       fail(err);
     } finally {
@@ -152,10 +253,11 @@ export function AccountLoginWizard({ open, account, groups, proxies, onCancel, o
 
   const handlePassword = async (values: { password: string }) => {
     if (!accountId) return;
+    touchedRef.current = true;
     setSubmitting(true);
     setError(null);
     try {
-      applyStep(await accountLoginApi.password(accountId, values.password));
+      applyQueuedStep(await accountLoginApi.password(accountId, values.password));
     } catch (err) {
       fail(err);
     } finally {
@@ -164,6 +266,7 @@ export function AccountLoginWizard({ open, account, groups, proxies, onCancel, o
   };
 
   const handleFinish = async (values: Record<string, string>) => {
+    if (busy) return undefined;
     if (step === 0) return handleStart(values as unknown as StartForm);
     if (step === 1) return handleCode(values as { code: string });
     if (step === 2) return handlePassword(values as { password: string });
@@ -186,6 +289,7 @@ export function AccountLoginWizard({ open, account, groups, proxies, onCancel, o
           onCancel();
           return;
         }
+        if (busy) return;
         form.submit();
       }}
       okText={
@@ -198,7 +302,7 @@ export function AccountLoginWizard({ open, account, groups, proxies, onCancel, o
               : t('accounts:loginWizard.okSendCode')
       }
       cancelText={step === 3 ? t('common:close') : t('common:cancel')}
-      confirmLoading={submitting}
+      confirmLoading={busy}
       maskClosable={false}
       width={520}
     >
@@ -299,12 +403,6 @@ export function AccountLoginWizard({ open, account, groups, proxies, onCancel, o
           </Form.Item>
         ) : null}
 
-        {step === 1 ? (
-          <Button type="link" size="small" onClick={handleResend} loading={submitting} style={{ padding: 0 }}>
-            {t('accounts:loginWizard.resendCode')}
-          </Button>
-        ) : null}
-
         {step === 2 ? (
           <Form.Item
             label={t('accounts:loginWizard.passwordLabel')}
@@ -314,6 +412,12 @@ export function AccountLoginWizard({ open, account, groups, proxies, onCancel, o
           >
             <Input.Password placeholder={t('accounts:loginWizard.passwordPlaceholder')} autoFocus />
           </Form.Item>
+        ) : null}
+
+        {step === 1 || step === 2 ? (
+          <Button type="link" size="small" onClick={handleResend} disabled={busy} style={{ padding: 0 }}>
+            {t('accounts:loginWizard.resendCode')}
+          </Button>
         ) : null}
 
         {step === 3 ? (

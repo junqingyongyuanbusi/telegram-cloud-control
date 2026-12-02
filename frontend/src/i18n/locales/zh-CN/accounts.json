@@ -402,6 +402,11 @@
     "passwordRequired": "请输入两步验证密码",
     "passwordExtra": "这个号开了两步验证，需要补一次密码才能拿到会话。",
     "passwordPlaceholder": "两步验证密码",
+    "codeSentMessage": "验证码已发送，请输入收到的验证码",
+    "passwordRequiredMessage": "验证码已通过，该账号开启了两步验证，请继续输入两步验证密码",
+    "doneMessage": "登录成功，会话已写回该账号",
+    "taskFailed": "登录任务执行失败，请检查后重试",
+    "pollTimeout": "等待 Worker 处理超时，请到任务中心查看状态或重试",
     "doneTip": "会话已加密写回 tg_accounts.session_enc。可以点「单号检测」确认它能连上。"
   },
   "qrLogin": {

@@ -349,7 +349,7 @@ export const messageApi = {
 export const taskApi = {
   list: (query: TaskListQuery, options?: RequestOptions) =>
     api.get<TaskListResponse>('/api/tasks', { ...query }, options),
-  get: (id: UUID) => api.get<TaskOut>(`/api/tasks/${id}`),
+  get: (id: UUID, options?: RequestOptions) => api.get<TaskOut>(`/api/tasks/${id}`, undefined, options),
   retry: (id: UUID) => api.post<TaskActionResponse>(`/api/tasks/${id}/retry`),
   cancel: (id: UUID) => api.post<TaskActionResponse>(`/api/tasks/${id}/cancel`),
   /**

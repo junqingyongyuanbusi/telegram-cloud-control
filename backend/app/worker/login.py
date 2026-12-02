@@ -290,11 +290,9 @@ async def login_code(session: Any, *, task: Task, account: TgAccount, worker: An
                     extra={"worker_id": worker.worker_id, "account_id": str(account.id), "task_id": str(task.id)},
                 )
                 return {"step": STEP_PASSWORD}
-            retryable = task.attempts < 2  # 验证码错允许重试一次，不无限重试
             if isinstance(exc, PhoneCodeExpiredError):
                 await core_events.clear_login_session(worker.redis, account.id)
-                retryable = False
-            raise _failure(account, exc, prefix="提交验证码失败", retryable=retryable) from exc
+            raise _failure(account, exc, prefix="提交验证码失败", retryable=False) from exc
         return await finalize(
             session, client=client, account=account, worker=worker, task=task,
             action="account.login_code", user=user,
@@ -321,8 +319,7 @@ async def login_password(session: Any, *, task: Task, account: TgAccount, worker
         try:
             user = await client.sign_in(password=password)
         except Exception as exc:  # noqa: BLE001
-            retryable = task.attempts < 2  # 密码错允许重试一次
-            raise _failure(account, exc, prefix="提交两步验证密码失败", retryable=retryable) from exc
+            raise _failure(account, exc, prefix="提交两步验证密码失败", retryable=False) from exc
         return await finalize(
             session, client=client, account=account, worker=worker, task=task,
             action="account.login_password", user=user,

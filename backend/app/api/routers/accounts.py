@@ -278,17 +278,6 @@ async def _summary(session: AsyncSession, ids: Optional[List[uuid.UUID]]) -> Acc
     )
 
 
-def _login_step(account: TgAccount) -> str:
-    """登录进度：API 只写任务，真正执行在 Worker，所以按该号当前落库状态推断步骤。"""
-    account_status = enum_value(account.status)
-    if account_status == AccountStatus.healthy.value and account.session_enc:
-        return "done"
-    blob = f"{account.status_reason or ''} {account.last_error or ''}"
-    if any(key in blob for key in ("两步", "2FA", "password", "密码")):
-        return "password_required"
-    return "code_required"
-
-
 # ---------------- 列表 / 汇总 ----------------
 
 @router.get("", response_model=AccountListResponse, summary="账号列表（含筛选与汇总）")
@@ -1077,13 +1066,12 @@ async def login_code(
         detail={"task_id": str(task.id)},
     )
     await session.commit()
-    step = _login_step(account)
-    message = {
-        "done": "登录完成，会话已写回该账号",
-        "password_required": "该号开启了两步验证，请继续提交两步密码",
-        "code_required": "验证码已提交，等待 Worker 完成登录",
-    }.get(step, "验证码已提交")
-    return LoginStepResponse(account_id=account.id, step=step, message=message, task_id=task.id)
+    return LoginStepResponse(
+        account_id=account.id,
+        step="code_required",
+        message="验证码已提交，正在等待 Worker 校验…",
+        task_id=task.id,
+    )
 
 
 @router.post("/login/password", response_model=LoginStepResponse, summary="登录第三步：提交两步验证密码")
@@ -1113,13 +1101,11 @@ async def login_password(
         detail={"task_id": str(task.id)},
     )
     await session.commit()
-    # 两步密码是操作者要提交的最后一步：接口这一侧就算走完（会话由 Worker 随后写回），
-    # 所以回 done，前端可以关掉登录弹窗、刷新账号列表看状态。
     logger.info("已提交两步密码 account_id=%s task_id=%s", account.id, task.id)
     return LoginStepResponse(
         account_id=account.id,
-        step="done",
-        message="两步密码已提交，Worker 完成后会把加密会话写回该账号（可刷新列表查看状态）",
+        step="password_required",
+        message="两步密码已提交，正在等待 Worker 校验…",
         task_id=task.id,
     )
 
