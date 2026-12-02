@@ -11,6 +11,7 @@
     "searchPlaceholder": "Search by group title / username",
     "filterAll": "All groups",
     "filterSpeakable": "Speakable only",
+    "filterKind": "Filter by type",
     "filterLanguage": "Filter by language",
     "filterKeyword": "Keyword",
     "totalGroups": "{{count}} groups",

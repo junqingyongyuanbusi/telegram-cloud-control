@@ -56,9 +56,12 @@ const isDiscussionRow = (row: GroupSearchMatchOut) => {
   return reason ? reason === 'ok' : row.status !== 'rejected';
 };
 
+const KNOWN_PROFILE_KINDS = ['megagroup', 'group', 'chat', 'channel'] as const;
+
 /** 群档案筛选字段：与账号 / 任务列表共用 useTableQuery 的口径。 */
 interface ProfileFilters extends Record<string, unknown> {
   q: string;
+  kind: string;
   speakable: boolean;
   language: string;
 }
@@ -69,6 +72,21 @@ export default function GroupIntel() {
   const [view, setView] = useState<'profiles' | 'collect'>('profiles');
 
   const kindLabel = (value: string) => t(`groupIntel:kind.${value}`, { defaultValue: value });
+  const kindOptions = (facets: { value: string; count: number }[] | undefined, selected: string) => {
+    const counts = new Map((facets ?? []).map((item) => [item.value, item.count]));
+    const keys: string[] = [...KNOWN_PROFILE_KINDS];
+    for (const key of counts.keys()) {
+      if (!keys.includes(key)) keys.push(key);
+    }
+    if (selected && !keys.includes(selected)) keys.push(selected);
+    return keys.map((value) => {
+      const count = counts.get(value) ?? 0;
+      return {
+        value,
+        label: count ? `${kindLabel(value)} (${count})` : kindLabel(value),
+      };
+    });
+  };
   const discoverySourceLabel = (value: string) =>
     t(`groupIntel:discoverySource.${value}`, { defaultValue: value });
 
@@ -94,7 +112,7 @@ export default function GroupIntel() {
   };
   // 群档案筛选：与账号 / 任务列表同一套 useTableQuery，分页、排序、重置口径一致。
   const q = useTableQuery<ProfileFilters>({
-    filters: { q: '', speakable: false, language: '' },
+    filters: { q: '', kind: '', speakable: false, language: '' },
     pageSize: 20,
     sort: 'member_count',
     order: 'desc',
@@ -155,6 +173,7 @@ export default function GroupIntel() {
     () =>
       groupIntelApi.profiles({
         q: q.filters.q || undefined,
+        kind: q.filters.kind || undefined,
         speakable: q.filters.speakable || undefined,
         language: q.filters.language || undefined,
         sort: q.sort ?? undefined,
@@ -174,6 +193,7 @@ export default function GroupIntel() {
       for (let pageNo = 1; ; pageNo += 1) {
         const res = await groupIntelApi.profiles({
           q: q.filters.q || undefined,
+          kind: q.filters.kind || undefined,
           speakable: true,
           language: q.filters.language || undefined,
           page: pageNo,
@@ -341,6 +361,12 @@ export default function GroupIntel() {
             },
           },
           {
+            key: 'kind',
+            label: t('groupIntel:profiles.columns.kind'),
+            display: q.filters.kind ? kindLabel(q.filters.kind) : '',
+            clear: () => q.setFilter('kind', ''),
+          },
+          {
             key: 'speakable',
             label: t('groupIntel:profiles.columns.speak'),
             display: q.filters.speakable ? t('groupIntel:profiles.filterSpeakable') : '',
@@ -364,6 +390,14 @@ export default function GroupIntel() {
           />
         }
       >
+        <Select
+          allowClear
+          value={q.filters.kind || undefined}
+          placeholder={t('groupIntel:profiles.filterKind')}
+          onChange={(value?: string) => q.setFilter('kind', value ?? '')}
+          style={{ width: 156 }}
+          options={kindOptions(profiles.data?.summary.kinds, q.filters.kind)}
+        />
         <Select
           value={q.filters.speakable ? 'speakable' : 'all'}
           onChange={(value) => q.setFilter('speakable', value === 'speakable')}

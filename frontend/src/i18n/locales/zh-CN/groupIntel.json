@@ -11,6 +11,7 @@
     "searchPlaceholder": "按群名 / 用户名搜索",
     "filterAll": "全部群",
     "filterSpeakable": "只看能发言的",
+    "filterKind": "按类型筛选",
     "filterLanguage": "按语言筛选",
     "filterKeyword": "关键词",
     "totalGroups": "共 {{count}} 个群",

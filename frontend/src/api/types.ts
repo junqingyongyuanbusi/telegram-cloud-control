@@ -1462,6 +1462,7 @@ export interface GroupProfileListResponse {
     groups?: number;
     members_collected?: number;
     events_today?: number;
+    kinds?: RegionFacet[];
     countries?: RegionFacet[];
     languages?: RegionFacet[];
     country_sources?: RegionFacet[];

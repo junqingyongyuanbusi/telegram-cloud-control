@@ -928,6 +928,7 @@ async def group_library(
 async def list_profiles(
     q: Optional[str] = Query(default=None, description="按群名/用户名模糊搜索"),
     account_id: Optional[uuid.UUID] = Query(default=None),
+    kind: Optional[str] = Query(default=None, description="按群类型过滤，如 megagroup / group / chat / channel"),
     country: Optional[str] = Query(default=None, description="按国家/地区代码过滤，如 TH / VN"),
     language: Optional[str] = Query(default=None, description="按语言代码过滤，如 th / vi / en"),
     country_source: Optional[str] = Query(
@@ -975,9 +976,11 @@ async def list_profiles(
             or_(GroupProfile.send_permission.is_(None), GroupProfile.send_permission != "restricted")
         )
 
-    # 国家/语言/来源筛选只收窄结果，不参与分面统计：
-    # 否则选中「TH」之后下拉只剩 TH，用户没法直接换到别的国家。
+    # 类型/国家/语言/来源筛选只收窄结果，不参与分面统计：
+    # 否则选中某一项之后下拉只剩该项，用户没法直接切换到其他值。
     facet_conditions = list(conditions)
+    if kind:
+        conditions.append(GroupProfile.kind == kind.strip().lower()[:16])
     if country:
         conditions.append(GroupProfile.country == country.strip().upper()[:8])
     if language:
@@ -986,11 +989,12 @@ async def list_profiles(
         conditions.append(GroupProfile.country_source == country_source.strip().lower()[:16])
 
     async def _facet(column: Any) -> list[dict[str, Any]]:
+        count_expr = func.count(func.distinct(GroupProfile.tg_chat_id))
         rows = await session.execute(
-            select(column, func.count())
+            select(column, count_expr)
             .where(*facet_conditions, column.is_not(None), column != "")
             .group_by(column)
-            .order_by(func.count().desc(), column)
+            .order_by(count_expr.desc(), column)
         )
         return [{"value": str(value), "count": int(count or 0)} for value, count in rows.all()]
 
@@ -1047,7 +1051,8 @@ async def list_profiles(
             "groups": int(total or 0),
             "members_collected": int(members_total or 0),
             "events_today": int(events_today or 0),
-            # 分面给前端做下拉：库里有哪个国家/语言就筛哪个，不再写死一份清单。
+            # 分面给前端做下拉：库里有哪个类型/国家/语言就筛哪个，不再写死一份清单。
+            "kinds": await _facet(GroupProfile.kind),
             "countries": await _facet(GroupProfile.country),
             "languages": await _facet(GroupProfile.language),
             "country_sources": await _facet(GroupProfile.country_source),

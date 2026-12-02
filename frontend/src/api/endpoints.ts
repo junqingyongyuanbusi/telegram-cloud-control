@@ -446,6 +446,7 @@ export const groupIntelApi = {
   profiles: (query: {
     q?: string;
     account_id?: UUID | null;
+    kind?: string;
     country?: string;
     language?: string;
     /** 国家来源：target 检索目标 / inferred 文本推断 */
