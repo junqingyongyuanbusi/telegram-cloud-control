@@ -23,7 +23,7 @@ from sqlalchemy import select  # noqa: E402
 
 from app.db import SessionFactory  # noqa: E402
 from app.models import GroupProfile  # noqa: E402
-from app.services.group_precision import detect_country, detect_language  # noqa: E402
+from app.services.group_precision import detect_country, detect_group_language  # noqa: E402
 
 
 async def run(dry_run: bool, limit: int | None) -> None:
@@ -37,7 +37,13 @@ async def run(dry_run: bool, limit: int | None) -> None:
         for profile in rows:
             sample = f"{profile.title or ''}\n{profile.about or ''}".strip()
             sample = sample or str(profile.username or "")
-            lang = profile.language if profile.language not in (None, "", "unknown") else detect_language(sample)
+            detected = detect_group_language(profile.title, profile.about)
+            if profile.language in (None, "", "unknown"):
+                lang = detected
+            elif profile.language == "en" and detected not in ("unknown", "en"):
+                lang = detected
+            else:
+                lang = profile.language
             geo = detect_country(sample, username=profile.username, language=lang)
             if geo.country:
                 country, source = geo.country, "inferred"

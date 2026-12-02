@@ -612,7 +612,7 @@ SPAM_NEGATIVE_TERMS: tuple[str, ...] = (
 #: 语言判断用的停用词/特征词。
 SHARED_MS_ID_STOPWORDS = frozenset(
     "dan yang untuk dengan ini itu kami kita anda ada dari pada akan di ke "
-    "saham emas modal belajar".split()
+    "saham emas modal belajar bersama berminat".split()
 )
 MALAY_LEXICAL = frozenset(
     "kumpulan pelaburan boleh tak saya awak korang sembang kelas ringgit myr bursa klse".split()
@@ -635,11 +635,44 @@ EN_COMMON_WORDS = frozenset(
 )
 ES_MARKERS = frozenset(
     "señales senales divisas oro comunidad grupo foro inversion inversión mercado mercados "
-    "analisis análisis gratis bolsa futuros binarias latinoamerica latam".split()
+    "analisis análisis gratis bolsa futuros binarias latinoamerica latam "
+    "los las del ayuda estafas prevención prevencion información informacion "
+    "bienvenidos español espanol educación educacion".split()
 )
 PT_MARKERS = frozenset(
     "sinais comunidade ouro mercado mercados analise análise investimentos investimento "
     "gratuito cripto acoes ações dolar dólar brasileiro brasil".split()
+)
+UZ_MARKERS = frozenset(
+    "assalomu alaykum aleykum daromad kanali signallar ustoz darslik darsliklar "
+    "boshqalar bilan uchun sohada yerda uzbek ozbek oʻzbekiston oʻzbekistonliklar "
+    "qilish valyuta birjasi treding bilimlarini buyicha".split()
+)
+SO_MARKERS = frozenset("waxaa mamnuuc aflagaado loogu xayeesiimo soomaali somali".split())
+VI_ACCENTED_WORDS = frozenset(
+    "nhóm vàng sàn việt đồng tín hiệu giao dịch chứng khoán thảo luận miễn phí người đầu tư cộng "
+    "không công thân báo chém gió làm giàu khó ngày hàng làng chát tài chính quán".split()
+)
+VI_PHRASES: tuple[str, ...] = (
+    "cong dong",
+    "giao dich",
+    "tin hieu",
+    "thao luan",
+    "chung khoan",
+    "dau tu",
+    "chia se",
+    "mien phi",
+    "nguoi viet",
+    "thi truong",
+    "co phieu",
+    "tai chinh",
+    "kiem tien",
+)
+
+_URL_OR_HANDLE_RE = re.compile(
+    r"https?://\S+|\bt\.me/\S+|\bwww\.\S+|@[a-z0-9_]+|"
+    r"\b[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:com|net|org|io|co|pro|vn|th|id|my|sg|xyz|app|me)\b(?:/\S*)?",
+    re.I,
 )
 
 _THAI_RE = re.compile(r"[\u0e00-\u0e7f]")
@@ -648,9 +681,31 @@ _JP_KANA_RE = re.compile(r"[\u3040-\u30ff]")
 _KR_HANGUL_RE = re.compile(r"[\uac00-\ud7af\u1100-\u11ff]")
 _CYRILLIC_RE = re.compile(r"[\u0400-\u04ff]")
 _ARABIC_RE = re.compile(r"[\u0600-\u06ff]")
-_VI_RE = re.compile(r"[ăâđêôơưàáảãạằắẳẵặầấẩẫậèéẻẽẹềếểễệìíỉĩịòóỏõọồốổỗộờớởỡợùúủũụừứửữựỳýỷỹỵ]", re.I)
+_KHMER_RE = re.compile(r"[ក-៿]")
+_SINHALA_RE = re.compile(r"[඀-෿]")
+_TELUGU_RE = re.compile(r"[ఀ-౿]")
+_DEVANAGARI_RE = re.compile(r"[ऀ-ॿ]")
+_MYANMAR_RE = re.compile(r"[က-႟]")
+# (lang, pattern, min_chars_for_ratio, ratio_multiplier, min_chars_unconditional)
+_NON_LATIN_SCRIPTS: tuple[tuple[str, re.Pattern[str], int, int, int], ...] = (
+    ("th", _THAI_RE, 3, 5, 5),
+    ("ko", _KR_HANGUL_RE, 2, 5, 4),
+    ("zh", _CJK_RE, 2, 5, 4),
+    ("ru", _CYRILLIC_RE, 3, 5, 5),
+    ("ar", _ARABIC_RE, 3, 5, 5),
+    ("km", _KHMER_RE, 3, 5, 5),
+    ("si", _SINHALA_RE, 3, 5, 5),
+    ("te", _TELUGU_RE, 3, 5, 5),
+    ("hi", _DEVANAGARI_RE, 3, 5, 5),
+    ("my", _MYANMAR_RE, 3, 5, 5),
+)
+_VI_UNIQUE_RE = re.compile(
+    r"[ăđơưảạằắẳẵặầấẩẫậẻẽẹềếểễệỉĩịỏọồốổỗộờớởỡợủũụừứửữựỳỷỹỵ]",
+    re.I,
+)
 _ES_CHAR_RE = re.compile(r"[ñ¿¡]", re.I)
 _PT_CHAR_RE = re.compile(r"[ãõç]", re.I)
+_UZ_CHAR_RE = re.compile(r"[og][ʻʼ]", re.I)
 _WORD_RE = re.compile(r"[a-z0-9]+")
 _UNICODE_WORD_RE = re.compile(r"[^\W_]+", re.UNICODE)
 
@@ -682,38 +737,40 @@ def _username_tokens_text(username: Optional[str]) -> str:
 
 
 def detect_language(text: str) -> str:
-    """轻量语言判断：先判非拉丁字符集与越南语，再区分印尼语/马来语/英语，不盲目兜底 en。"""
+    """轻量语言判断：先去外链/@句柄，再判非拉丁字符集与越南语，最后区分印尼/马来/西葡/乌兹/索马里/英语。"""
 
     value = normalize_text(text)
     if not value:
         return "unknown"
-    thai = len(_THAI_RE.findall(value))
-    kana = len(_JP_KANA_RE.findall(value))
-    hangul = len(_KR_HANGUL_RE.findall(value))
-    cjk = len(_CJK_RE.findall(value))
-    cyrillic = len(_CYRILLIC_RE.findall(value))
-    arabic = len(_ARABIC_RE.findall(value))
-    letters = sum(1 for char in value if char.isalpha())
+    clean = normalize_text(_URL_OR_HANDLE_RE.sub(" ", value))
+    if not clean:
+        return "unknown"
 
-    if thai and thai * 2 >= max(letters, 1):
-        return "th"
-    if kana and (kana + cjk) * 2 >= max(letters, 1):
-        return "ja"
-    if hangul and hangul * 2 >= max(letters, 1):
-        return "ko"
-    if cjk and cjk * 2 >= max(letters, 1):
-        return "zh"
-    if cyrillic and cyrillic * 2 >= max(letters, 1):
-        return "ru"
-    if arabic and arabic * 2 >= max(letters, 1):
-        return "ar"
-    if len(_VI_RE.findall(value)) >= 2:
+    letters = max(sum(1 for char in clean if char.isalpha()), 1)
+    non_latin: list[tuple[str, int]] = []
+    kana = len(_JP_KANA_RE.findall(clean))
+    cjk = len(_CJK_RE.findall(clean))
+    if kana:
+        ja_count = kana + cjk
+        if ja_count * 2 >= letters or (ja_count >= 2 and ja_count * 5 >= letters) or ja_count >= 4:
+            non_latin.append(("ja", ja_count))
+    for lang, pattern, min_ratio, ratio_mult, min_uncond in _NON_LATIN_SCRIPTS:
+        count = cjk if lang == "zh" else len(pattern.findall(clean))
+        if count and (count * 2 >= letters or (count >= min_ratio and count * ratio_mult >= letters) or count >= min_uncond):
+            non_latin.append((lang, count))
+    if non_latin:
+        return max(non_latin, key=lambda item: item[1])[0]
+
+    if _VI_UNIQUE_RE.search(clean):
         return "vi"
 
-    words = set(_WORD_RE.findall(value.casefold()))
-    u_words = set(_UNICODE_WORD_RE.findall(value.casefold()))
+    words = set(_WORD_RE.findall(clean.casefold()))
+    u_words = set(_UNICODE_WORD_RE.findall(clean.casefold()))
     if not words and not u_words:
         return "unknown"
+    if (u_words & VI_ACCENTED_WORDS) or any(_contains(clean, phrase) for phrase in VI_PHRASES):
+        return "vi"
+
     id_lex = len(words & INDONESIAN_LEXICAL)
     ms_lex = len(words & MALAY_LEXICAL)
     id_hits = len(words & INDONESIAN_MARKERS)
@@ -722,6 +779,8 @@ def detect_language(text: str) -> str:
     en_stop_hits = len(words & EN_STOPWORDS)
     es_hits = len(u_words & ES_MARKERS)
     pt_hits = len(u_words & PT_MARKERS)
+    uz_hits = len(u_words & UZ_MARKERS)
+    so_hits = len(u_words & SO_MARKERS)
 
     if id_lex >= 1 and ms_lex == 0 and en_stop_hits == 0:
         return "id"
@@ -731,13 +790,42 @@ def detect_language(text: str) -> str:
         return "id"
     if (ms_hits + shared_hits) >= 2 and (ms_lex >= 1 or shared_hits >= 1):
         return "ms"
-    if (_PT_CHAR_RE.search(value) and pt_hits >= 1) or (pt_hits >= 2 and pt_hits > es_hits):
+    if uz_hits >= 2 or (uz_hits >= 1 and _UZ_CHAR_RE.search(clean)):
+        return "uz"
+    if so_hits >= 2:
+        return "so"
+    if (_PT_CHAR_RE.search(clean) and pt_hits >= 1) or (pt_hits >= 2 and pt_hits > es_hits):
         return "pt"
-    if (_ES_CHAR_RE.search(value) and es_hits >= 1) or (es_hits >= 2 and es_hits >= pt_hits):
+    if (_ES_CHAR_RE.search(clean) and es_hits >= 1) or (es_hits >= 2 and es_hits >= pt_hits):
         return "es"
     if words & EN_STOPWORDS or words & EN_COMMON_WORDS:
         return "en"
     return "unknown"
+
+
+_TELEGRAM_PREVIEW_ABOUT_RE = re.compile(r"you can view and join .+ right away[.!]?", re.I)
+
+
+def group_language_about(about: str) -> str:
+    """取得简介正文，排除 Telegram 预览页默认文案、链接和账号句柄。"""
+    value = normalize_text(about)
+    if _TELEGRAM_PREVIEW_ABOUT_RE.fullmatch(value):
+        return ""
+    return normalize_text(_URL_OR_HANDLE_RE.sub(" ", value))
+
+
+def detect_group_language(title: str = "", about: str = "") -> str:
+    """只看群名和真实简介。非英文群名优先，英文或未识别的群名再看简介。"""
+    title_lang = detect_language(title)
+    if title_lang not in ("unknown", "en"):
+        return title_lang
+    about = group_language_about(about)
+    about_lang = detect_language(about)
+    if about_lang != "unknown":
+        return about_lang
+    if title_lang != "unknown":
+        return title_lang
+    return detect_language(f"{title or ''}\n{about}")
 
 
 #: 语言到「最可能的归属国家/地区」的先验；只用于文本没有任何地理词时兜底。
@@ -752,6 +840,13 @@ LANGUAGE_COUNTRY_PRIOR: dict[str, str] = {
     "ja": "JP",
     "ko": "KR",
     "pt": "BR",
+    "km": "KH",
+    "si": "LK",
+    "uz": "UZ",
+    "so": "SO",
+    "te": "IN",
+    "hi": "IN",
+    "my": "MM",
 }
 
 #: 强地理词：国家名、国民、本地语言自称、本地银行/支付方式/监管/交易所/城市。命中一次就足以定归属。
@@ -1192,9 +1287,7 @@ def score_group(
 
     title_text = normalize_text(title)
     about_text = normalize_text(about)
-    user_text = _username_tokens_text(username)
     combined = f"{title_text}\n{about_text}"
-    lang_sample = f"{title_text}\n{about_text}".strip() or user_text
     topics = canonical_topics(keywords)
     raw_keywords = [normalize_text(item) for item in keywords if normalize_text(item)]
     raw_tokens = _keyword_tokens(raw_keywords, country=country)
@@ -1206,7 +1299,7 @@ def score_group(
     conflict_hits = conflict_region_evidence(combined, country, username=username) if not region_hit else []
     intent_hit, intent_hits = intent_evidence(combined, username=username)
 
-    language = detected_language or detect_language(lang_sample)
+    language = detected_language or detect_group_language(title_text, about_text)
     target_languages = {str(item).casefold() for item in languages if str(item).strip()}
 
     # 名称（含用户名补充）：直接命中主题/用户词给 30，拆词命中给 24，仅用户名命中给 26/22。

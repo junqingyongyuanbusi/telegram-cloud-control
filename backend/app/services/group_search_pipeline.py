@@ -51,7 +51,7 @@ from app.services.group_precision import (
     _keyword_tokens,
     canonical_topics,
     detect_country,
-    detect_language,
+    detect_group_language,
     discussion_verdict,
     normalize_text,
     permission_verdict,
@@ -390,7 +390,7 @@ def screen_discussion_group(candidate: Candidate, config: SearchConfig) -> Scree
 
     # 元数据推断（仅填充字段，不参与拦截）
     sample = f"{title}\n{about}".strip() or (username or "")
-    language = detect_language(sample) if sample else None
+    language = detect_group_language(title, about)
     if language == "unknown":
         language = None
     geo = detect_country(sample, username=username, language=language)

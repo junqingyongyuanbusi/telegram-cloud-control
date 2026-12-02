@@ -24,6 +24,7 @@ import app.services.group_search_pipeline as pipeline_mod
 from app.models import GroupProfile, TaskStatus, UserRole
 from app.schemas.group_intel import PreciseSearchRequest
 from app.services.group_discovery import ExtractedLink
+from app.services.group_intel import upsert_profile
 from app.services.group_search import build_hashtags
 from app.services.group_search_pipeline import (
     Candidate,
@@ -388,6 +389,83 @@ def test_screen_discussion_group_rules() -> None:
     # active_only=False -> 不需验活直接 accepted
     r_no_act = screen_discussion_group(Candidate(chat_id=105, chat=good), cfg_all)
     assert r_no_act.status == "accepted"
+
+    # 6) 语言优先规则：英文群名 + 越语简介（full_chat / t.me 预览）→ vi 且推断归属 VN；
+    #    越语群名 + 英文简介 → 仍保持 vi；英文群名 + 英文简介 → en。
+    en_title_chat = FakeChannel(106, "Forex Gold Hub", username="forex_gold_hub", megagroup=True, participants_count=300)
+    r_vi_full = screen_discussion_group(
+        Candidate(
+            chat_id=106,
+            chat=en_title_chat,
+            full=_make_full(about="Cộng đồng chia sẻ tín hiệu vàng miễn phí"),
+        ),
+        cfg_all,
+    )
+    assert r_vi_full.language == "vi" and r_vi_full.country == "VN", r_vi_full
+
+    r_vi_tme = screen_discussion_group(
+        Candidate(
+            chat_id=106,
+            chat=en_title_chat,
+            tme={"about": "Cong dong giao dich Forex Viet Nam"},
+        ),
+        cfg_all,
+    )
+    assert r_vi_tme.language == "vi" and r_vi_tme.country == "VN", r_vi_tme
+
+    vi_title_chat = FakeChannel(107, "Cộng đồng Forex Việt Nam", username="vn_fx_chat", megagroup=True, participants_count=300)
+    r_vi_title = screen_discussion_group(
+        Candidate(
+            chat_id=107,
+            chat=vi_title_chat,
+            full=_make_full(about="Daily trading signals and market discussion for global traders"),
+        ),
+        cfg_all,
+    )
+    assert r_vi_title.language == "vi", r_vi_title
+
+    r_en_both = screen_discussion_group(
+        Candidate(
+            chat_id=106,
+            chat=en_title_chat,
+            full=_make_full(about="Daily market talk and forex signals"),
+        ),
+        cfg_all,
+    )
+    assert r_en_both.language == "en", r_en_both
+
+
+async def test_upsert_profile_language_priority() -> None:
+    session = FakeSession()
+    account_id = uuid.uuid4()
+
+    # 仅英文群名先入库 → en；后续补齐越语简介时应细化为 vi。
+    prof = await upsert_profile(
+        session,
+        account_id=account_id,
+        tg_chat_id=6001,
+        title="Forex Gold Club",
+        username="forex_gold_club",
+    )
+    assert prof.language == "en", prof.language
+
+    prof = await upsert_profile(
+        session,
+        account_id=account_id,
+        tg_chat_id=6001,
+        about="Cộng đồng chia sẻ tín hiệu vàng miễn phí",
+    )
+    assert prof.language == "vi", prof.language
+    assert prof.country == "VN", prof.country
+
+    # 已经是具体非英文语种（vi），后续即使收到英文简介也不覆盖。
+    prof = await upsert_profile(
+        session,
+        account_id=account_id,
+        tg_chat_id=6001,
+        about="Daily forex signals and global market talk",
+    )
+    assert prof.language == "vi", prof.language
 
 
 # ---------------------------------------------------------------- 2. 免费通道 + 频道滚雪球顺序 + HTTP 预筛
@@ -861,6 +939,7 @@ async def _run_all() -> None:
     try:
         test_build_hashtags_and_schema()
         test_screen_discussion_group_rules()
+        await test_upsert_profile_language_priority()
         await test_tme_helpers_directly()
         await test_free_channels_stories_snowball_order_and_tme_http()
         await test_floodwait_short_continue_and_long_converge()

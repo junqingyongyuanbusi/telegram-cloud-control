@@ -6,6 +6,7 @@ from app.services.group_precision import (
     canonical_topics,
     classify,
     detect_country,
+    detect_group_language,
     detect_language,
     discussion_verdict,
     permission_verdict,
@@ -213,6 +214,102 @@ def main() -> None:
         joined=True,
     )
     assert cross_group.breakdown.get("trust") == 8, cross_group
+
+    # detect_language 回归：西/葡不误判成越语；越语带调/无调/简称识别；长英文末尾短 CJK 注脚仍判 en。
+    assert detect_language("Señales de inversión y análisis") == "es"
+    assert detect_language("Análise de ações e dólar") == "pt"
+    assert detect_language("Forex Vietnam") == "en"
+    assert detect_language("Forex Việt Nam") == "vi"
+    assert detect_language("Nhóm Forex") == "vi"
+    assert detect_language("Cong dong giao dich Forex Viet Nam") == "vi"
+    assert detect_language("XAUUSD 外汇交流") == "zh"
+    assert (
+        detect_language(
+            "Daily forex signals and live market analysis for global traders who share "
+            "price action updates every morning 交流群"
+        )
+        == "en"
+    )
+
+    # 非英文群名优先；英文或未识别的群名再看真实简介。
+    assert detect_group_language("Forex Traders Club", "Cộng đồng chia sẻ tín hiệu vàng miễn phí") == "vi"
+    assert detect_group_language("Forex Traders Club", "Cong dong giao dich Forex Viet Nam") == "vi"
+    assert (
+        detect_group_language(
+            "Forex Traders Club",
+            "Nhóm chia sẻ kèo vàng https://t.me/forex_free_signals @the_admin",
+        )
+        == "vi"
+    )
+    assert detect_group_language("Cộng đồng Forex Việt Nam", "Daily signals and discussion for global traders") == "vi"
+    assert detect_group_language("Cộng đồng Forex Việt Nam", "") == "vi"
+    assert detect_group_language("Forex Việt Nam", "") == "vi"
+    assert detect_group_language("Forex Traders", "กลุ่มเทรดทองคำ พูดคุยวิเคราะห์กราฟ") == "th"
+    assert detect_group_language("Forex Traders", "外汇黄金实盘交流讨论") == "zh"
+    assert detect_group_language("Forex Traders", "Grup diskusi trading forex harian") == "id"
+    assert detect_group_language("Forex Traders", "Kumpulan sembang forex malaysia untuk belajar") == "ms"
+    assert detect_group_language("Forex Traders", "Форекс чат и обсуждение сделок") == "ru"
+    assert detect_group_language("Forex Traders", "Señales de inversión y análisis diario") == "es"
+    assert detect_group_language("Forex Traders", "Análise de ações e dólar diariamente") == "pt"
+    assert (
+        detect_group_language(
+            "กลุ่มเทรด Forex ไทย",
+            "Daily forex signals and live market analysis for global traders everywhere",
+        )
+        == "th"
+    )
+    assert (
+        detect_group_language(
+            "外汇黄金交流群",
+            "Daily forex signals and live market analysis for global traders everywhere",
+        )
+        == "zh"
+    )
+    assert detect_group_language("Forex Traders", "Daily market talk and signals") == "en"
+    assert detect_group_language("Forex Traders", "") == "en"
+    assert detect_group_language("Alpha Beta", "Nhóm chia sẻ kèo vàng") == "vi"
+    assert detect_group_language("Alpha Beta", "Daily forex market talk") == "en"
+    assert detect_group_language("Alpha", "You can view and join @kumpulan_forex_my right away.") == "unknown"
+    assert detect_group_language("Alpha", "https://t.me/kumpulan_forex_my") == "unknown"
+    # 生产超级群实测边界：无 ăđơư 的越南语变音词、夹杂外链的泰语/印尼语/西语及小语种脚本
+    assert detect_group_language("D.C Chém Gió", "https://t.me/chemgioDC") == "vi"
+    assert detect_group_language("Làm giàu không khó", "") == "vi"
+    assert detect_group_language("MNG Trading - Chat", "Không sl là không thua") == "vi"
+    assert detect_group_language("TrueWallet ไทย", "24/7") == "th"
+    assert (
+        detect_group_language(
+            "Bitcoin Addict",
+            "ชุมชนBitcoin, Blockchain & Cryptocurrency แจกหวย ห้องข่าว(News): t.me/news Twitter: twitter.com/foo",
+        )
+        == "th"
+    )
+    assert (
+        detect_group_language(
+            "Forex Trader WikiFX 2",
+            "La App WikiFX sirve para consultar los brokers de divisas. Dedicada a la ayuda en prevención de las estafas",
+        )
+        == "es"
+    )
+    assert (
+        detect_group_language(
+            "Free Flow Forex (EA Lounge Indonesia)",
+            "FreeFlowForex FREE EA - Bot Forex Berminat join cuan bersama FF? For more information contact our team",
+        )
+        == "id"
+    )
+    assert detect_group_language("RCB Forex Community", "ចែករំលែកចំណេះដឹង និងពិភាក្សាគ្នា Forex") == "km"
+    assert detect_group_language("Mr.Forex Trading Discussion Group", "මෙය discussion group එකක් forex trading") == "si"
+    assert detect_group_language("Forex Trader తెలుగు (Chatting)", "Trading Questions and Market Discussions") == "te"
+    assert detect_group_language("Forex Trading Group", "Assalomu alaykum bu Forex Trading kanali daromad") == "uz"
+    assert detect_group_language("SFP Community Chat", "Waxaa Groupka Mamnuuc Ka Ah Aflagaado") == "so"
+
+    vi_by_about = score_group(
+        title="Forex Gold Club",
+        about="Cộng đồng chia sẻ tín hiệu vàng miễn phí",
+        keywords=["Forex"],
+    )
+    assert vi_by_about.language == "vi", vi_by_about
+    assert vi_by_about.country == "VN" and vi_by_about.country_source == "inferred", vi_by_about
 
     print("group_precision_check: ok")
 

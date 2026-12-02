@@ -12,7 +12,6 @@
 from __future__ import annotations
 
 import logging
-import re
 import uuid
 from datetime import datetime, timezone
 from typing import Any, Optional
@@ -120,27 +119,26 @@ async def upsert_profile(
         profile.source = source
     if raw:
         profile.raw = {**(profile.raw or {}), **raw}
-    # 普通采集（join_event / profile_sync / t.me 富化）不传语言/地区：库里还空着时按群名+简介补一次。
-    # 已经有值就不再改写——精准检索写入的判定不能被后来的标题推断覆盖；"unknown" 当作没判断。
+    # 普通采集补齐未知语言，也允许用新群资料细化已有的英文标签。
+    effective_title = profile.title or ""
+    effective_about = profile.about or ""
     need_language = language is None and profile.language in (None, "", "unknown")
+    can_refine_en = language is None and profile.language == "en" and bool(title or about)
     need_country = country is None and not profile.country
-    if need_language or need_country:
-        from app.services.group_precision import detect_country, detect_language
+    if need_language or can_refine_en or need_country:
+        from app.services.group_precision import detect_country, detect_group_language
 
-        sample = f"{title or profile.title or ''}\n{about or profile.about or ''}".strip()
-        username_for_geo = username if username is not None else profile.username
-        sample = sample or str(username_for_geo or "")
-        if need_language:
-            language = detect_language(sample)
+        if need_language or can_refine_en:
+            detected = detect_group_language(effective_title, effective_about)
+            if need_language or detected not in ("unknown", "en"):
+                language = detected
         if need_country:
+            username_for_geo = profile.username
+            sample = f"{effective_title}\n{effective_about}".strip() or str(username_for_geo or "")
             geo = detect_country(sample, username=username_for_geo, language=language or profile.language)
             if geo.country:
                 country = geo.country
                 country_source = country_source or "inferred"
-
-    # 泰文标题统一按 th 归类：个别来源把它标成 en，语言筛选会漏掉这些群。
-    if language == "en" and re.search(r"[฀-๿]", str(title or profile.title or "")):
-        language = "th"
 
     if language is not None:
         profile.language = language[:8]
