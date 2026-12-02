@@ -10,21 +10,19 @@ from typing import Iterable, Mapping
 
 
 class SearchSource(str, Enum):
-    """标准化的找群候选来源枚举。"""
+    """标准化的免费找群候选来源枚举。"""
 
     CONTACTS_SEARCH = "contacts_search"
-    GLOBAL_MESSAGE_SEARCH = "global_message_search"
     SHORT_QUERY = "short_query"
-    LINKED_CHAT = "linked_chat"
+    GLOBAL_MESSAGE_SEARCH = "global_message_search"
+    CHANNEL_POSTS = "channel_posts"
+    STORY_POSTS = "story_posts"
     CHANNEL_RECOMMENDATION = "channel_recommendation"
+    LINKED_CHAT = "linked_chat"
     CHANNEL_MESSAGE_LINK = "channel_message_link"
     JOINED_GROUP_GRAPH = "joined_group_graph"
     CANDIDATE_LINK = "candidate_link"
     TME_PREVIEW = "tme_preview"
-    EXTERNAL_WEB = "external_web"
-    CHANNEL_POSTS = "channel_posts"
-    COMMON_CHAT_GRAPH = "common_chat_graph"
-    LOCAL_INDEX = "local_index"
 
 
 LEGACY_SOURCE_ALIASES: dict[str, str] = {
@@ -41,47 +39,46 @@ LEGACY_SOURCE_ALIASES: dict[str, str] = {
 
 SEARCH_SOURCE_LABELS: dict[str, str] = {
     SearchSource.CONTACTS_SEARCH.value: "原生搜索",
-    SearchSource.GLOBAL_MESSAGE_SEARCH.value: "消息反查",
     SearchSource.SHORT_QUERY.value: "短词召回",
-    SearchSource.LINKED_CHAT.value: "频道讨论群",
+    SearchSource.GLOBAL_MESSAGE_SEARCH.value: "消息反查",
+    SearchSource.CHANNEL_POSTS.value: "频道标签帖子",
+    SearchSource.STORY_POSTS.value: "公开Story标签",
     SearchSource.CHANNEL_RECOMMENDATION.value: "相似推荐",
+    SearchSource.LINKED_CHAT.value: "频道讨论群",
     SearchSource.CHANNEL_MESSAGE_LINK.value: "频道外链",
     SearchSource.JOINED_GROUP_GRAPH.value: "已入群图谱",
     SearchSource.CANDIDATE_LINK.value: "人工候选链接",
     SearchSource.TME_PREVIEW.value: "t.me公开页",
-    SearchSource.EXTERNAL_WEB.value: "外部网页/目录",
-    SearchSource.CHANNEL_POSTS.value: "频道帖子搜索",
-    SearchSource.COMMON_CHAT_GRAPH.value: "共同群扩展",
-    SearchSource.LOCAL_INDEX.value: "本地历史群库",
 }
 
-#: Telegram 官方搜索 / 原生图谱 / 本地已核验索引（直接反映实体在 TG 内部存在）
+#: Telegram 官方搜索 / 原生图谱（直接反映实体在 TG 内部存在）
 NATIVE_TG_SOURCES: frozenset[str] = frozenset(
     {
         SearchSource.CONTACTS_SEARCH.value,
-        SearchSource.GLOBAL_MESSAGE_SEARCH.value,
         SearchSource.SHORT_QUERY.value,
-        SearchSource.LINKED_CHAT.value,
-        SearchSource.CHANNEL_RECOMMENDATION.value,
-        SearchSource.CHANNEL_MESSAGE_LINK.value,
+        SearchSource.GLOBAL_MESSAGE_SEARCH.value,
         SearchSource.CHANNEL_POSTS.value,
-        SearchSource.LOCAL_INDEX.value,
+        SearchSource.STORY_POSTS.value,
+        SearchSource.CHANNEL_RECOMMENDATION.value,
+        SearchSource.LINKED_CHAT.value,
+        SearchSource.CHANNEL_MESSAGE_LINK.value,
+        "local_index",
     }
 )
 
-#: 与我方账号产生过实际会话关系的来源（已入群、与已知成员的共同群）
+#: 与我方账号产生过实际会话关系的来源（已入群；保留历史 common_chat_graph 兼容旧库）
 JOINED_GRAPH_SOURCES: frozenset[str] = frozenset(
     {
         SearchSource.JOINED_GROUP_GRAPH.value,
-        SearchSource.COMMON_CHAT_GRAPH.value,
+        "common_chat_graph",
     }
 )
 
-#: 外部非 TG 原生入口（必须先走 ResolveUsername/CheckChatInvite 实体验证）
+#: 外部非 TG 原生入口（必须先走 ResolveUsername/CheckChatInvite 实体验证；保留 external_web 兼容旧库）
 EXTERNAL_SOURCES: frozenset[str] = frozenset(
     {
         SearchSource.CANDIDATE_LINK.value,
-        SearchSource.EXTERNAL_WEB.value,
+        "external_web",
     }
 )
 

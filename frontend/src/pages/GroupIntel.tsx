@@ -1,5 +1,5 @@
 /**
- * 群情报：关键词找群与精准找群的入口，页面只展示找到的群档案。
+ * 群情报：关键词检索公开讨论组，结果沉淀为群档案。
  *
  * 搜索全程只读：不加群、不发言、不回应。
  */
@@ -7,12 +7,12 @@ import { useEffect, useState } from 'react';
 import {
   Alert,
   Button,
-  Checkbox,
   Input,
   InputNumber,
   Modal,
   Segmented,
   Space,
+  Switch,
   Table,
   Tabs,
   Tag,
@@ -22,7 +22,6 @@ import {
 } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import {
-  AimOutlined,
   CloudUploadOutlined,
   ReloadOutlined,
   SearchOutlined,
@@ -38,7 +37,6 @@ import { groupIntelApi } from '../api/endpoints';
 import GroupCollectPanel from './GroupCollectPanel';
 import { useAsyncData } from '../hooks/useAsyncData';
 import { buildActiveFilters, useTableQuery } from '../hooks/useTableQuery';
-import { notifySuccess } from '../utils/feedback';
 import type {
   GroupProfileOut,
   GroupSearchMatchOut,
@@ -103,25 +101,12 @@ export default function GroupIntel() {
   });
   const [draftKeyword, setDraftKeyword] = useState('');
   const commitKeyword = () => q.setFilter('q', draftKeyword.trim());
-  // 按关键词找群：走 Telegram 原生搜索，结果直接落进群档案
-  const [findOpen, setFindOpen] = useState(false);
-  const [findBusy, setFindBusy] = useState(false);
-  const [findKeywords, setFindKeywords] = useState('');
-  const [findPer, setFindPer] = useState(50);
-  const [findMinMembers, setFindMinMembers] = useState(500);
-  const [findKind, setFindKind] = useState<'any' | 'group' | 'channel'>('group');
-  // 查询扩展：地区 + 语言 + linked_chat；留空则保持旧行为（只搜原始关键词）
-  const [findRegions, setFindRegions] = useState<string[]>([]);
-  const [findLanguages, setFindLanguages] = useState<string[]>([]);
-  const [findExpandLinked, setFindExpandLinked] = useState(true);
-  // 第二步结果扩展：消息链接 / 相似推荐 / t.me 富化（都只读）
-  const [findExpandMessages, setFindExpandMessages] = useState(true);
-  const [findExpandRecommendations, setFindExpandRecommendations] = useState(true);
-  const [findEnrichTme, setFindEnrichTme] = useState(true);
-  // 精准检索：多源召回 + 近 3 个月活跃/可发言校验
+  // 讨论组检索：多源免费召回 + 近 3 个月活跃/可发言校验
   const [preciseOpen, setPreciseOpen] = useState(false);
   const [preciseBusy, setPreciseBusy] = useState(false);
   const [preciseKeywords, setPreciseKeywords] = useState('');
+  const [preciseMinMembers, setPreciseMinMembers] = useState(0);
+  const [preciseActiveOnly, setPreciseActiveOnly] = useState(true);
   const [preciseResultTab, setPreciseResultTab] = useState<'verified' | 'pending'>('verified');
   const [preciseTaskId, setPreciseTaskId] = useState<string | null>(null);
   const [preciseBatchId, setPreciseBatchId] = useState<string | null>(null);
@@ -319,10 +304,7 @@ export default function GroupIntel() {
             <Button icon={<ReloadOutlined />} onClick={() => void profiles.reload()}>
               {t('common:refresh')}
             </Button>
-            <Button icon={<SearchOutlined />} onClick={() => setFindOpen(true)}>
-              {t('groupIntel:actions.keywordSearch')}
-            </Button>
-            <Button type="primary" ghost icon={<AimOutlined />} onClick={() => setPreciseOpen(true)}>
+            <Button type="primary" icon={<SearchOutlined />} onClick={() => setPreciseOpen(true)}>
               {t('groupIntel:actions.preciseSearch')}
             </Button>
           </Space>
@@ -447,8 +429,8 @@ export default function GroupIntel() {
           title: t('groupIntel:profiles.emptyTitle'),
           description: t('groupIntel:profiles.emptyText'),
           action: (
-            <Button type="primary" onClick={() => setFindOpen(true)}>
-              {t('groupIntel:actions.keywordSearch')}
+            <Button type="primary" icon={<SearchOutlined />} onClick={() => setPreciseOpen(true)}>
+              {t('groupIntel:actions.preciseSearch')}
             </Button>
           ),
         }}
@@ -457,147 +439,6 @@ export default function GroupIntel() {
       ) : (
         <GroupCollectPanel />
       )}
-
-      <Modal
-        open={findOpen}
-        title={t('groupIntel:findModal.title')}
-        okText={t('groupIntel:findModal.okText')}
-        cancelText={t('common:cancel')}
-        confirmLoading={findBusy}
-        onCancel={() => setFindOpen(false)}
-        onOk={async () => {
-          const keywords = findKeywords
-            .split(/[,\n，]/)
-            .map((item) => item.trim())
-            .filter(Boolean);
-          if (!keywords.length) {
-            toast.warning(t('groupIntel:findModal.keywordRequired'));
-            return;
-          }
-          setFindBusy(true);
-          try {
-            const res = await groupIntelApi.searchGroups({
-              scope: 'all',
-              keywords,
-              per_keyword: findPer,
-              min_members: findMinMembers,
-              kind: findKind,
-              regions: findRegions,
-              languages: findLanguages,
-              max_queries: 120,
-              expand_linked_chats: findExpandLinked,
-              max_linked_chats: 50,
-              expand_messages: findExpandMessages,
-              message_channels: 10,
-              message_limit: 200,
-              max_links: 100,
-              expand_recommendations: findExpandRecommendations,
-              recommendation_channels: 10,
-              enrich_tme: findEnrichTme,
-              tme_limit: 50,
-            });
-            setFindOpen(false);
-            notifySuccess(res.message);
-            void profiles.reload();
-          } catch {
-            /* client 已统一提示 */
-          } finally {
-            setFindBusy(false);
-          }
-        }}
-      >
-        <div className="tg-stack" style={{ gap: 'var(--tg-space-lg)' }}>
-          <Alert
-            type="info"
-            showIcon
-            message={t('groupIntel:findModal.alertTitle')}
-            description={t('groupIntel:findModal.alertDescription')}
-          />
-          <div className="tg-stack" style={{ gap: 2 }}>
-            <span>{t('groupIntel:findModal.keywordsLabel')}</span>
-            <Input.TextArea
-              rows={2}
-              style={{ maxWidth: 460 }}
-              placeholder={t('groupIntel:findModal.keywordsPlaceholder')}
-              value={findKeywords}
-              onChange={(e) => setFindKeywords(e.target.value)}
-            />
-          </div>
-          <div className="tg-stack" style={{ gap: 6 }}>
-            <span>{t('groupIntel:findModal.regionExpandLabel')}</span>
-            <Space wrap>
-              <Select
-                mode="multiple"
-                allowClear
-                value={findRegions}
-                onChange={setFindRegions}
-                style={{ minWidth: 220 }}
-                placeholder={t('groupIntel:findModal.regionPlaceholder')}
-                options={[
-                  { label: t('groupIntel:findModal.regions.MY'), value: 'MY' },
-                  { label: t('groupIntel:findModal.regions.SG'), value: 'SG' },
-                  { label: t('groupIntel:findModal.regions.ID'), value: 'ID' },
-                  { label: t('groupIntel:findModal.regions.TH'), value: 'TH' },
-                ]}
-              />
-              <Select
-                mode="multiple"
-                allowClear
-                value={findLanguages}
-                onChange={setFindLanguages}
-                style={{ minWidth: 200 }}
-                placeholder={t('groupIntel:findModal.languagePlaceholder')}
-                options={[
-                  { label: t('groupIntel:findModal.languages.ms'), value: 'ms' },
-                  { label: t('groupIntel:findModal.languages.en'), value: 'en' },
-                  { label: t('groupIntel:findModal.languages.zh'), value: 'zh' },
-                  { label: t('groupIntel:findModal.languages.id'), value: 'id' },
-                  { label: t('groupIntel:findModal.languages.th'), value: 'th' },
-                ]}
-              />
-            </Space>
-            <Checkbox checked={findExpandLinked} onChange={(e) => setFindExpandLinked(e.target.checked)}>
-              {t('groupIntel:findModal.expandLinked')}
-            </Checkbox>
-            <Checkbox checked={findExpandMessages} onChange={(e) => setFindExpandMessages(e.target.checked)}>
-              {t('groupIntel:findModal.expandMessages')}
-            </Checkbox>
-            <Checkbox
-              checked={findExpandRecommendations}
-              onChange={(e) => setFindExpandRecommendations(e.target.checked)}
-            >
-              {t('groupIntel:findModal.expandRecommendations')}
-            </Checkbox>
-            <Checkbox checked={findEnrichTme} onChange={(e) => setFindEnrichTme(e.target.checked)}>
-              {t('groupIntel:findModal.enrichTme')}
-            </Checkbox>
-            <span className="tg-muted">
-              {t('groupIntel:findModal.expandHint')}
-            </span>
-          </div>
-          <Space size="large" wrap>
-            <span>
-              {t('groupIntel:findModal.perKeywordPrefix')}
-              <InputNumber min={1} max={100} value={findPer} onChange={(v) => setFindPer(Number(v) || 50)} style={{ width: 90, margin: '0 6px' }} />
-              {t('groupIntel:findModal.perKeywordSuffix')}
-            </span>
-            <span>
-              {t('groupIntel:findModal.minMembersLabel')}
-              <InputNumber min={0} max={1000000} step={100} value={findMinMembers} onChange={(v) => setFindMinMembers(Number(v) || 0)} style={{ width: 120, margin: '0 6px' }} />
-            </span>
-            <Select
-              value={findKind}
-              onChange={setFindKind}
-              style={{ width: 130 }}
-              options={[
-                { value: 'group', label: t('groupIntel:findModal.kindOptions.group') },
-                { value: 'channel', label: t('groupIntel:findModal.kindOptions.channel') },
-                { value: 'any', label: t('groupIntel:findModal.kindOptions.any') },
-              ]}
-            />
-          </Space>
-        </div>
-      </Modal>
 
       <Modal
         open={preciseOpen}
@@ -634,45 +475,8 @@ export default function GroupIntel() {
               scope: 'all',
               dispatch: 'round_robin',
               keywords,
-              per_keyword: 50,
-              max_queries: 120,
-              group_only: true,
-              public_only: true,
-              enable_contacts_search: true,
-              contacts_query_limit: 120,
-              include_linked_groups: true,
-              max_linked_chats: 50,
-              exclude_readonly: true,
-              search_messages: true,
-              message_search_queries: 5,
-              message_search_pages: 2,
-              full_check_limit: 60,
-              simple_screen: true,
-              expand_short_queries: true,
-              short_query_limit: 20,
-              expand_recommendations: true,
-              recommendation_channels: 8,
-              expand_channel_messages: true,
-              message_channels: 8,
-              message_limit: 100,
-              scan_joined_groups: true,
-              joined_group_limit: 15,
-              enrich_tme: true,
-              tme_limit: 30,
-              expand_channel_posts: true,
-              channel_posts_query_limit: 5,
-              allow_paid_channel_posts: false,
-              channel_posts_max_stars: 0,
-              expand_external_web: true,
-              external_web_query_limit: 3,
-              external_web_candidate_limit: 30,
-              allow_paid_external_search: false,
-              expand_common_chats: true,
-              common_chat_user_limit: 8,
-              rpc_budget: 180,
-              verify_activity: true,
-              activity_check_limit: 60,
-              ai_expand: false,
+              min_members: preciseMinMembers,
+              active_only: preciseActiveOnly,
             });
             setPreciseRows([]);
             setPreciseBatch(null);
@@ -698,6 +502,23 @@ export default function GroupIntel() {
                 onChange={(e) => setPreciseKeywords(e.target.value)}
               />
             </div>
+            <Space size="large" wrap align="center">
+              <Space size={8} align="center">
+                <span>{t('groupIntel:preciseModal.minMembersLabel')}</span>
+                <InputNumber
+                  min={0}
+                  max={1000000}
+                  step={50}
+                  value={preciseMinMembers}
+                  onChange={(v) => setPreciseMinMembers(Number(v) || 0)}
+                  style={{ width: 110 }}
+                />
+              </Space>
+              <Space size={8} align="center">
+                <Switch checked={preciseActiveOnly} onChange={setPreciseActiveOnly} size="small" />
+                <span>{t('groupIntel:preciseModal.activeOnlyLabel')}</span>
+              </Space>
+            </Space>
           </div>
         ) : (
           <div className="tg-stack" style={{ gap: 'var(--tg-space-md)' }}>
@@ -746,12 +567,21 @@ export default function GroupIntel() {
               <Space size={[6, 6]} wrap>
                 <Tag color="blue">
                   {t('groupIntel:preciseModal.stats.contactsSearch', {
-                    count: preciseBatch.source_stats.contacts_search ?? 0,
+                    count:
+                      (preciseBatch.source_stats.contacts_search ?? 0) +
+                      (preciseBatch.source_stats.short_query ?? 0),
                   })}
                 </Tag>
                 <Tag color="cyan">
                   {t('groupIntel:preciseModal.stats.messageSearch', {
                     count: preciseBatch.source_stats.global_message_search ?? 0,
+                  })}
+                </Tag>
+                <Tag color="purple">
+                  {t('groupIntel:preciseModal.stats.postSeeds', {
+                    count:
+                      (preciseBatch.source_stats.channel_posts ?? 0) +
+                      (preciseBatch.source_stats.story_posts ?? 0),
                   })}
                 </Tag>
                 <Tag color="geekblue">
@@ -763,20 +593,8 @@ export default function GroupIntel() {
                   })}
                 </Tag>
                 <Tag>
-                  {t('groupIntel:preciseModal.stats.postSeeds', {
-                    count: preciseBatch.source_stats.channel_posts_seeds ?? 0,
-                  })}
-                </Tag>
-                <Tag>
-                  {t('groupIntel:preciseModal.stats.externalLinks', {
-                    count: preciseBatch.source_stats.external_links ?? 0,
-                  })}
-                </Tag>
-                <Tag>
                   {t('groupIntel:preciseModal.stats.relationGraph', {
-                    count:
-                      (preciseBatch.source_stats.joined_group_graph ?? 0) +
-                      (preciseBatch.source_stats.common_chat_graph ?? 0),
+                    count: preciseBatch.source_stats.joined_group_graph ?? 0,
                   })}
                 </Tag>
                 <Tag color="green">

@@ -367,80 +367,17 @@ export const groupIntelApi = {
   stats: () => api.get<GroupIntelStats>('/api/group-intel/stats'),
   /** 批量采集：对选中的号采它们已加入的群（只读，不发言） */
   collect: (payload: GroupCollectRequest) => api.post<BulkResultOut>('/api/group-intel/collect', payload),
-  /** 按关键词找公开群：走 Telegram 原生搜索（不用第三方群目录站） */
-  searchGroups: (payload: {
-    scope?: string;
-    account_ids?: string[];
-    keywords: string[];
-    per_keyword?: number;
-    min_members?: number;
-    kind?: 'any' | 'group' | 'channel';
-    limit?: number;
-    regions?: string[];
-    languages?: string[];
-    max_queries?: number;
-    expand_linked_chats?: boolean;
-    max_linked_chats?: number;
-    expand_messages?: boolean;
-    message_channels?: number;
-    message_limit?: number;
-    expand_recommendations?: boolean;
-    recommendation_channels?: number;
-    enrich_tme?: boolean;
-    tme_limit?: number;
-    max_links?: number;
-  }) => api.post<BulkResultOut>('/api/group-intel/search-groups', payload),
-  /** 精准检索公开讨论组：多语言扩展 + 类型/权限校验 + 相关性评分 */
+  /** 检索公开讨论组：多源免费召回 + 权限/活跃度校验 */
   preciseSearch: (payload: {
     scope?: string;
-    account_ids?: string[];
+    account_ids?: string[] | null;
+    limit?: number;
     dispatch?: 'round_robin' | 'each';
     keywords: string[];
     country?: string | null;
     languages?: string[];
-    per_keyword?: number;
     min_members?: number;
-    max_queries?: number;
-    group_only?: boolean;
-    public_only?: boolean;
-    include_linked_groups?: boolean;
-    max_linked_chats?: number;
-    exclude_readonly?: boolean;
-    simple_screen?: boolean;
-    search_messages?: boolean;
-    message_search_queries?: number;
-    message_search_pages?: number;
-    full_check_limit?: number;
-    min_relevance_score?: number;
-    enable_contacts_search?: boolean;
-    contacts_query_limit?: number;
-    expand_short_queries?: boolean;
-    short_query_limit?: number;
-    expand_recommendations?: boolean;
-    recommendation_channels?: number;
-    expand_channel_messages?: boolean;
-    message_channels?: number;
-    message_limit?: number;
-    scan_joined_groups?: boolean;
-    joined_group_limit?: number;
-    enrich_tme?: boolean;
-    tme_limit?: number;
-    expand_scope_preset?: boolean;
-    expand_channel_posts?: boolean;
-    channel_posts_query_limit?: number;
-    allow_paid_channel_posts?: boolean;
-    channel_posts_max_stars?: number;
-    expand_external_web?: boolean;
-    external_web_query_limit?: number;
-    external_web_candidate_limit?: number;
-    allow_paid_external_search?: boolean;
-    expand_common_chats?: boolean;
-    common_chat_user_limit?: number;
-    rpc_budget?: number;
-    verify_activity?: boolean;
-    activity_check_limit?: number;
-    ai_expand?: boolean;
-    ai_review?: boolean;
+    active_only?: boolean;
     candidate_links?: string[];
   }) => api.post<BulkResultOut>('/api/group-intel/search/precise', payload),
   preciseMatches: (taskId: string, status?: string) =>

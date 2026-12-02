@@ -30,7 +30,7 @@ from app.api.routers.campaigns import _submit_campaign
 from app.api.routers import build_order_by, enum_value, publish_task_safely
 from app.api.routers.accounts_bulk import scope_clause
 from app.services.account_label import account_label
-from app.services.group_sources import compute_source_trust, normalize_search_source, normalize_source_list
+from app.services.group_sources import normalize_search_source, normalize_source_list
 from app.services.local_group_search import SEARCH_TEXT, search_local_profiles
 from app.api.routers.accounts_bulk import _empty, _item, _resolve_accounts, _response
 from app.config import settings
@@ -77,7 +77,6 @@ from app.schemas import (
     KeywordWatchUpdate,
     ReplyRuleRequest,
     ReplyRuleUpdate,
-    SearchGroupsRequest,
 )
 from app.schemas.group_intel import (
     DiscoveryLeadOut,
@@ -120,58 +119,13 @@ def _event_out(event: GroupEvent, titles: dict[int, str]) -> GroupEventOut:
 
 # ---------------- 采集 ----------------
 
-@router.post("/search-groups", response_model=BulkResultResponse, summary="按关键词找公开群（Telegram 原生搜索）")
-async def search_public_groups(
-    payload: SearchGroupsRequest,
-    session: AsyncSession = Depends(get_session),
-    user: User = Depends(get_current_user),
-) -> BulkResultResponse:
-    """输入关键词，用 **Telegram 原生搜索**找出公开群/频道，直接落进群档案。
-
-    对手（彩虹）靠 hao123 / soso 这类第三方群目录站收集群链接——要爬、会失效、结果还旧；
-    官方 `contacts.Search` 实时返回匹配结果，**连成员数一起给**。找到的群之后可以直接
-    接「筛群」判定值不值得投、或直接「采集成员」。
-
-    参数：`keywords`（最多 20 个）、`limit`（每词取多少，≤100）、`min_members`（成员数门槛）、
-    `kind`（any / group / channel）。只读操作，不加群、不发言。
-    """
-    return await _submit_campaign(
-        session=session,
-        user=user,
-        action='search_groups',
-        task_type=TaskType.search_groups,
-        payload_scope=payload,
-        params={
-            "keywords": payload.keywords,
-            "limit": payload.per_keyword,
-            "min_members": payload.min_members,
-            "kind": payload.kind,
-            "regions": payload.regions,
-            "languages": payload.languages,
-            "max_queries": payload.max_queries,
-            "expand_linked_chats": payload.expand_linked_chats,
-            "max_linked_chats": payload.max_linked_chats,
-            "expand_messages": payload.expand_messages,
-            "message_channels": payload.message_channels,
-            "message_limit": payload.message_limit,
-            "expand_recommendations": payload.expand_recommendations,
-            "recommendation_channels": payload.recommendation_channels,
-            "enrich_tme": payload.enrich_tme,
-            "tme_limit": payload.tme_limit,
-            "max_links": payload.max_links,
-        },
-        priority=65,
-        usable_only=False,
-    )
-
-
-@router.post("/search/precise", response_model=BulkResultResponse, summary="精准检索讨论组（多源召回 + 活跃/可发言校验）")
+@router.post("/search/precise", response_model=BulkResultResponse, summary="精准检索讨论组（免费高召回 + 活跃/可发言校验）")
 async def precise_search_groups(
     payload: PreciseSearchRequest,
     session: AsyncSession = Depends(get_session),
     user: User = Depends(get_current_user),
 ) -> BulkResultResponse:
-    """按目标地区/语言精准检索公开讨论组（支持多号分片并行、图扩散、活跃度验活与可选 AI 复核）。"""
+    """按目标地区/语言免费检索公开可发言讨论组（支持多号分片并行、频道滚雪球与近90天活跃校验）。"""
 
     return await _submit_campaign(
         session=session,
@@ -180,55 +134,13 @@ async def precise_search_groups(
         task_type=TaskType.search_groups,
         payload_scope=payload,
         params={
-            "mode": "precise",
-            "dispatch": payload.dispatch,
             "keywords": payload.keywords,
             "country": payload.country,
             "languages": payload.languages,
-            "limit": payload.per_keyword,
             "min_members": payload.min_members,
-            "max_queries": payload.max_queries,
-            "group_only": payload.group_only,
-            "public_only": payload.public_only,
-            "include_linked_groups": payload.include_linked_groups,
-            "max_linked_chats": payload.max_linked_chats,
-            "exclude_readonly": payload.exclude_readonly,
-            "simple_screen": payload.simple_screen,
-            "search_messages": payload.search_messages,
-            "message_search_queries": payload.message_search_queries,
-            "message_search_pages": payload.message_search_pages,
-            "full_check_limit": payload.full_check_limit,
-            "min_relevance_score": payload.min_relevance_score,
-            "enable_contacts_search": payload.enable_contacts_search,
-            "contacts_query_limit": payload.contacts_query_limit,
-            "expand_short_queries": payload.expand_short_queries,
-            "short_query_limit": payload.short_query_limit,
-            "expand_recommendations": payload.expand_recommendations,
-            "recommendation_channels": payload.recommendation_channels,
-            "expand_channel_messages": payload.expand_channel_messages,
-            "message_channels": payload.message_channels,
-            "message_limit": payload.message_limit,
-            "scan_joined_groups": payload.scan_joined_groups,
-            "joined_group_limit": payload.joined_group_limit,
-            "enrich_tme": payload.enrich_tme,
-            "tme_limit": payload.tme_limit,
-            "expand_scope_preset": payload.expand_scope_preset,
-            "expand_channel_posts": payload.expand_channel_posts or payload.expand_scope_preset,
-            "channel_posts_query_limit": payload.channel_posts_query_limit,
-            "allow_paid_channel_posts": payload.allow_paid_channel_posts,
-            "channel_posts_max_stars": payload.channel_posts_max_stars,
-            "expand_external_web": payload.expand_external_web or payload.expand_scope_preset,
-            "external_web_query_limit": payload.external_web_query_limit,
-            "external_web_candidate_limit": payload.external_web_candidate_limit,
-            "allow_paid_external_search": payload.allow_paid_external_search,
-            "expand_common_chats": payload.expand_common_chats or payload.expand_scope_preset,
-            "common_chat_user_limit": payload.common_chat_user_limit,
-            "rpc_budget": payload.rpc_budget,
-            "verify_activity": payload.verify_activity,
-            "activity_check_limit": payload.activity_check_limit,
-            "ai_expand": payload.ai_expand,
-            "ai_review": payload.ai_review,
+            "active_only": payload.active_only,
             "candidate_links": payload.candidate_links,
+            "dispatch": payload.dispatch,
         },
         priority=65,
         usable_only=False,
@@ -393,6 +305,17 @@ async def get_precise_batch(
             if existing is None:
                 by_chat[out.tg_chat_id] = out
             else:
+                if status_priority_map.get(out.status, 0) > status_priority_map.get(existing.status, 0):
+                    existing.status = out.status
+                    existing.reasons = list(out.reasons)
+                    if out.profile_id is not None:
+                        existing.profile_id = out.profile_id
+                if out.relevance_score > existing.relevance_score:
+                    existing.relevance_score = out.relevance_score
+                if out.member_count is not None and (
+                    existing.member_count is None or out.member_count > existing.member_count
+                ):
+                    existing.member_count = out.member_count
                 existing.discovery_sources = normalize_source_list(
                     [*existing.discovery_sources, *out.discovery_sources]
                 )
@@ -414,25 +337,7 @@ async def get_precise_batch(
                     if ev_key not in seen_ev and len(existing.evidence) < 20:
                         seen_ev.add(ev_key)
                         existing.evidence.append(ev)
-
-                merged_joined = bool((existing.raw or {}).get("joined") or (out.raw or {}).get("joined"))
-                new_trust, new_tier, trust_reasons = compute_source_trust(
-                    existing.discovery_sources,
-                    source_counts=existing.source_counts,
-                    joined=merged_joined,
-                )
-                old_trust = int(existing.breakdown.get("trust") or existing.trust_bonus or 0)
-                if new_trust != old_trust:
-                    delta = new_trust - old_trust
-                    existing.breakdown = {**existing.breakdown, "trust": new_trust} if new_trust else {
-                        k: v for k, v in existing.breakdown.items() if k != "trust"
-                    }
-                    existing.relevance_score = max(0, min(100, existing.relevance_score + delta))
-                    existing.trust_bonus = new_trust
-                for r in trust_reasons:
-                    if r not in existing.reasons:
-                        existing.reasons.append(r)
-                if new_tier == "tg_verified" or out.verification_tier == "tg_verified":
+                if out.verification_tier == "tg_verified":
                     existing.verification_tier = "tg_verified"
     deduped = sorted(
         by_chat.values(),

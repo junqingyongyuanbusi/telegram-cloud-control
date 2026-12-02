@@ -1,9 +1,8 @@
 {
   "title": "群情报",
-  "description": "用关键词找群或精准找群，找到的群统一沉淀为群档案。",
+  "description": "按关键词检索公开讨论组，活跃可发言的群自动沉淀为群档案。",
   "actions": {
-    "keywordSearch": "按关键词找群",
-    "preciseSearch": "精准找群",
+    "preciseSearch": "关键词找群",
     "syncToJoin": "同步到加群",
     "syncToJoinTooltip": "按当前关键词筛出可发言群，把邀请链接 / @用户名 带到「加群」页"
   },
@@ -16,7 +15,7 @@
     "filterKeyword": "关键词",
     "totalGroups": "共 {{count}} 个群",
     "emptyTitle": "还没有群档案",
-    "emptyText": "用右上角「按关键词找群」或「精准找群」开始搜索",
+    "emptyText": "点击右上角「关键词找群」开始检索公开讨论组",
     "syncEmptyWarning": "没有可同步的群：这些群既没采到邀请链接，也没有公开用户名",
     "unnamedGroup": "未命名群",
     "unsynced": "未同步",
@@ -67,8 +66,8 @@
     "candidate_link": "人工候选链接",
     "tme_preview": "t.me公开页",
     "external_web": "外部网页/目录",
-    "channel_posts": "频道帖子搜索",
-    "common_chat_graph": "共同群扩展",
+    "channel_posts": "频道标签帖",
+    "story_posts": "动态标签",
     "local_index": "本地历史群库",
     "contacts": "原生搜索",
     "short_core": "短词兜底",
@@ -79,51 +78,15 @@
     "channel_link": "频道外链",
     "web_candidate": "外部候选"
   },
-  "findModal": {
-    "title": "按关键词找公开群",
-    "okText": "开始搜索",
-    "keywordRequired": "至少填一个关键词",
-    "alertTitle": "用 Telegram 原生搜索找群，不依赖第三方目录站",
-    "alertDescription": "输入关键词，系统直接调 Telegram 的公开搜索（可选按地区/语言扩展成多组查询），连成员数一起返回；找到的群会落进下面的群档案，之后可以接着用「筛群」判断值不值得投。全程只读：不加群、不发言。",
-    "keywordsLabel": "关键词（逗号或换行分隔，最多 20 个）",
-    "keywordsPlaceholder": "USDT\n开卡\ncrypto 中文",
-    "regionExpandLabel": "地区扩展（可选；不选则只搜原始关键词）",
-    "regionPlaceholder": "选择地区，例如马来西亚",
-    "languagePlaceholder": "群组后缀语言（默认按地区）",
-    "regions": {
-      "MY": "马来西亚 MY",
-      "SG": "新加坡 SG",
-      "ID": "印度尼西亚 ID",
-      "TH": "泰国 TH"
-    },
-    "languages": {
-      "ms": "马来语 ms",
-      "en": "英语 en",
-      "zh": "中文 zh",
-      "id": "印尼语 id",
-      "th": "泰语 th"
-    },
-    "expandLinked": "顺着公开频道的讨论群继续找（linked_chat，只读）",
-    "expandMessages": "读频道最近消息里的 t.me / @username，继续反查（图扩散 depth=1）",
-    "expandRecommendations": "取 Telegram 的相似频道推荐",
-    "enrichTme": "访问 t.me 公开页，补简介和成员数（不登录）",
-    "expandHint": "选了地区后，会把「主题词 × 地区 / 城市 / 本地语 / 中文 / 群组后缀」展开成多组查询（最多 120 条），比单词搜索覆盖更全；频道也会作为种子落档。本轮的查询产出会记进绩效表，跑满 5 次且连续 3 次 0 产出的扩展词会自动停用。",
-    "perKeywordPrefix": "每个词取",
-    "perKeywordSuffix": "个",
-    "minMembersLabel": "成员数 ≥",
-    "kindOptions": {
-      "group": "只要群",
-      "channel": "只要频道",
-      "any": "群和频道"
-    }
-  },
   "preciseModal": {
-    "title": "精准找群",
+    "title": "关键词找群",
     "okStart": "开始检索",
     "okRestart": "重新检索",
     "keywordRequired": "至少填一个关键词",
     "keywordsLabel": "关键词（逗号或换行分隔，最多 20 个）",
     "keywordsPlaceholder": "Forex Thailand\nกลุ่มเทรด Forex\nCrypto MY",
+    "minMembersLabel": "最低成员数",
+    "activeOnlyLabel": "仅保留近90天有消息",
     "status": {
       "batchFound": "检索到 {{count}} 个讨论组（已完成 {{completed}}/{{total}} 个账号任务）",
       "batchRunning": "多号检索进行中（已完成 {{completed}}/{{total}}，运行中 {{active}}）；每 3 秒自动刷新",
@@ -133,17 +96,16 @@
       "failedTasksPart": "（{{count}} 个子任务失败）",
       "taskDesc": "任务 {{taskId}}；近 3 个月有消息且可发言的群写入群档案。"
     },
-    "aiNotesTitle": "渠道/预算/AI 降级提示",
+    "aiNotesTitle": "执行提示",
     "stats": {
       "contactsSearch": "原生搜索 {{count}}",
       "messageSearch": "消息反查 {{count}}",
-      "channelLinked": "频道关联 {{count}}",
-      "postSeeds": "帖子种子 {{count}}",
-      "externalLinks": "外部链接 {{count}}",
-      "relationGraph": "关系图谱 {{count}}",
-      "accepted": "核验保留 {{count}}",
-      "needsReview": "待确认 {{count}}",
-      "filtered": "被过滤 {{count}}",
+      "postSeeds": "标签帖/动态 {{count}}",
+      "channelLinked": "频道扩散 {{count}}",
+      "relationGraph": "已入群图谱 {{count}}",
+      "accepted": "已入库 {{count}}",
+      "needsReview": "未确认 {{count}}",
+      "filtered": "已排除 {{count}}",
       "rpcUsed": "RPC消耗 {{count}}",
       "limitStopped": "限流/预算停机 {{count}}"
     },

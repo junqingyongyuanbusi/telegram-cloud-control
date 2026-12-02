@@ -1,12 +1,12 @@
-"""新版精准找群流水线的离线测试（mock Telegram / Session / AI，不连外网与数据库）。
+"""免费高召回讨论组检索流水线自检（离线 fake Telethon + mock HTTP）。
 
-    cd backend && .venv/bin/python -m tests.group_precise_pipeline_check
+运行方式：
+    cd backend && PYTHONPATH=. .venv/bin/python tests/group_precise_pipeline_check.py
 """
 
 from __future__ import annotations
 
 import asyncio
-import logging
 import random
 import uuid
 from contextlib import asynccontextmanager
@@ -14,1832 +14,862 @@ from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Any, Optional
 
+import httpx
 from telethon import functions
-from telethon.errors import AuthKeyUnregisteredError, FloodWaitError
+from telethon.errors import FloodWaitError
 from telethon.tl import types as tl_types
 
-import httpx
-
-from app.api.routers.group_intel import get_precise_batch
-from app.config import settings
-from app.models import AccountStatus, TaskStatus, TaskType
-from app.schemas.group_intel import GroupSearchMatchOut
-from app.services.external_group_sources import (
-    DirectoryAdapter,
-    SearchEngineAdapter,
-    SeedManifestAdapter,
-    fetch_external_candidates,
-    validate_external_url,
+import app.api.routers.group_intel as group_intel_router
+import app.services.group_search_pipeline as pipeline_mod
+from app.models import GroupProfile, TaskStatus, UserRole
+from app.schemas.group_intel import PreciseSearchRequest
+from app.services.group_discovery import ExtractedLink
+from app.services.group_search import build_hashtags
+from app.services.group_search_pipeline import (
+    Candidate,
+    SearchConfig,
+    harvest_tme_channel_links,
+    prescreen_tme_links,
+    screen_discussion_group,
 )
-from app.services.group_ai import expand_queries_with_ai, review_candidates_with_ai
-from app.services.group_search import expand_queries
-from app.worker import group_intel as worker_gi
-from app.worker.telethon_account import (
-    TaskFailure,
-    describe_exception,
-    flood_wait_seconds,
-    is_network_error,
-    map_exception_to_status,
-)
+from app.services.group_sources import SearchSource
+from app.worker.group_intel import GroupIntelMixin
+from app.worker.telethon_account import TaskFailure
 
 
-class Channel:
-    """模拟 Telethon Channel 实体（名称需含 channel 供 profile_fields_from_entity 识别）。"""
+# ---------------------------------------------------------------- 构造假 Telethon 实体
+
+
+class FakeChannel:
+    """模拟 Telethon Channel（超级群 megagroup=True 或广播频道 broadcast=True）。"""
 
     def __init__(
         self,
-        *,
-        id: int,
+        chat_id: int,
         title: str,
+        *,
         username: Optional[str] = None,
         megagroup: bool = True,
         broadcast: bool = False,
-        participants_count: Optional[int] = 500,
+        participants_count: Optional[int] = 120,
+        send_messages_banned: bool = False,
+        join_request: bool = False,
     ) -> None:
-        self.id = id
+        self.id = chat_id
         self.title = title
         self.username = username
         self.megagroup = megagroup
         self.broadcast = broadcast
-        self.gigagroup = False
-        self.monoforum = False
-        self.default_banned_rights = None
-        self.join_request = False
-        self.join_to_send = False
+        self.participants_count = participants_count
+        self.default_banned_rights = SimpleNamespace(send_messages=send_messages_banned)
+        self.join_request = join_request
         self.restricted = False
         self.scam = False
-        self.participants_count = participants_count
 
 
-class _FakeScalars:
-    def __init__(self, rows: list[Any]) -> None:
-        self._rows = rows
-        self._index = 0
-        self.closed = False
-
-    def __iter__(self):
-        return iter(self._rows)
-
-    def __aiter__(self):
-        self._index = 0
-        return self
-
-    async def __anext__(self):
-        if self._index >= len(self._rows):
-            raise StopAsyncIteration
-        row = self._rows[self._index]
-        self._index += 1
-        return row
-
-    async def close(self) -> None:
-        self.closed = True
+# 让 type(chat).__name__.lower() 包含 "channel"，与 Telethon Channel 一致
+FakeChannel.__name__ = "Channel"
 
 
-class _FakeSession:
-    def __init__(self) -> None:
-        self.executed: list[Any] = []
-        self.savepoints_entered = 0
-        self.savepoints_exited = 0
-        self.savepoints_rolled_back = 0
-        self.flushed = 0
-        self.stream_calls = 0
+def _make_full(
+    *,
+    about: str = "",
+    participants_count: Optional[int] = None,
+    linked_chat_id: Optional[int] = None,
+    chats: Optional[list[Any]] = None,
+    invite_link: Optional[str] = None,
+) -> Any:
+    exported = SimpleNamespace(link=invite_link) if invite_link else None
+    full_chat = SimpleNamespace(
+        about=about,
+        participants_count=participants_count,
+        linked_chat_id=linked_chat_id,
+        creator_id=None,
+        restricted=False,
+        date=None,
+        exported_invite=exported,
+    )
+    return SimpleNamespace(full_chat=full_chat, chats=list(chats or []))
 
-    async def scalars(self, _stmt: Any) -> _FakeScalars:
-        return _FakeScalars([])
 
-    async def stream_scalars(self, stmt: Any) -> _FakeScalars:
-        self.stream_calls += 1
-        return await self.scalars(stmt)
+def _make_msg(text: str, *, days_ago: int = 1, chat_id: Optional[int] = None) -> Any:
+    dt = datetime.now(tz=timezone.utc) - timedelta(days=days_ago)
+    peer = tl_types.PeerChannel(chat_id) if chat_id is not None else None
+    return SimpleNamespace(message=text, date=dt, peer_id=peer)
 
-    async def scalar(self, _stmt: Any) -> None:
-        return None
 
-    async def execute(self, stmt: Any) -> None:
-        self.executed.append(stmt)
+def _make_flood_wait(seconds: int) -> FloodWaitError:
+    err = FloodWaitError(request=None, capture=seconds)
+    err.seconds = seconds
+    return err
 
-    async def flush(self) -> None:
-        self.flushed += 1
 
-    async def commit(self) -> None:
-        return None
+# ---------------------------------------------------------------- 假异步 Session 与 Worker
+
+
+class FakeSession:
+    def __init__(
+        self,
+        *,
+        profiles: Optional[list[GroupProfile]] = None,
+        dialogs: Optional[list[Any]] = None,
+        fail_match_chat_ids: Optional[set[int]] = None,
+    ) -> None:
+        self.profiles: dict[int, GroupProfile] = {int(p.tg_chat_id): p for p in (profiles or [])}
+        self.dialogs = list(dialogs or [])
+        self.fail_match_chat_ids = set(fail_match_chat_ids or ())
+        self.matches: dict[int, dict[str, Any]] = {}
+        self.keywords: list[dict[str, Any]] = []
+        self.leads: list[Any] = []
+        self.rollbacks = 0
 
     @asynccontextmanager
     async def begin_nested(self):
-        self.savepoints_entered += 1
+        snapshot_profiles = dict(self.profiles)
+        snapshot_matches = dict(self.matches)
         try:
-            yield self
+            yield
         except BaseException:
-            self.savepoints_rolled_back += 1
+            self.profiles = snapshot_profiles
+            self.matches = snapshot_matches
+            self.rollbacks += 1
             raise
-        finally:
-            self.savepoints_exited += 1
+
+    async def scalars(self, stmt: Any) -> list[Any]:
+        sql = str(stmt)
+        if "group_profiles" in sql:
+            return list(self.profiles.values())
+        if "dialogs" in sql:
+            return list(self.dialogs)
+        return []
+
+    async def scalar(self, stmt: Any) -> Any:
+        sql = str(stmt)
+        if "group_profiles" in sql:
+            params = stmt.compile().params
+            for val in params.values():
+                if isinstance(val, int) and val in self.profiles:
+                    return self.profiles[val]
+        return None
+
+    def add(self, obj: Any) -> None:
+        if isinstance(obj, GroupProfile):
+            if getattr(obj, "id", None) is None:
+                obj.id = uuid.uuid4()
+            self.profiles[int(obj.tg_chat_id)] = obj
+        else:
+            self.leads.append(obj)
+
+    async def flush(self) -> None:
+        return None
+
+    async def execute(self, stmt: Any) -> None:
+        table = getattr(stmt, "table", None)
+        tname = getattr(table, "name", "")
+        params = stmt.compile().params
+        if tname == "group_search_matches":
+            cid = int(params["tg_chat_id"])
+            if cid in self.fail_match_chat_ids:
+                raise RuntimeError(f"simulated db failure for {cid}")
+            self.matches[cid] = dict(params)
+        elif tname == "group_search_keywords":
+            self.keywords.append(dict(params))
 
 
-class _Harness(worker_gi.GroupIntelMixin):
-    def __init__(self, client: Any) -> None:
-        self.log = logging.getLogger("group_precise_pipeline_check")
+class FakeWorker(GroupIntelMixin):
+    def __init__(self, client: Any, *, http_client: Optional[httpx.AsyncClient] = None) -> None:
         self._fake_client = client
+        self._http_client = http_client
         self.progress: list[dict[str, Any]] = []
-        self.applied_statuses: list[tuple[Optional[AccountStatus], BaseException]] = []
+        self.status_updates: list[Any] = []
 
-    def _client(self, _account_id: Any) -> Any:
+    def _client(self, account_id: Any) -> Any:
         return self._fake_client
 
-    def _campaign_rng(self, _task: Any, _payload: dict) -> random.Random:
+    def _campaign_rng(self, task: Any, payload: dict) -> random.Random:
         return random.Random(42)
 
-    async def _report_progress(self, _session: Any, _task: Any, **kwargs: Any) -> None:
+    async def _resolve_entity(self, client: Any, dialog: Any, session: Any = None) -> Any:
+        return getattr(dialog, "_entity", None)
+
+    async def _report_progress(self, session: Any, task: Any, **kwargs: Any) -> None:
         self.progress.append(kwargs)
 
-    async def _apply_status(
+    async def _apply_status(self, session: Any, account: Any, exc: BaseException, status: Any = None) -> None:
+        self.status_updates.append((exc, status))
+
+    def _failure(self, exc: BaseException, prefix: str = "") -> TaskFailure:
+        return TaskFailure(f"{prefix}: {exc}", retryable=True)
+
+
+class FakeTelethonClient:
+    """可编程假 Telethon 客户端，记录全部 RPC 调用顺序与参数。"""
+
+    def __init__(
         self,
-        _session: Any,
-        account: Any,
-        exc: BaseException,
-        status: Optional[AccountStatus] = None,
-    ) -> Optional[AccountStatus]:
-        resolved = status or map_exception_to_status(exc)
-        self.applied_statuses.append((resolved, exc))
-        if resolved is None:
-            return None
-        account.status = resolved
-        account.status_reason = describe_exception(exc)[:255]
-        wait = flood_wait_seconds(exc)
-        if wait:
-            account.flood_until = datetime.now(tz=timezone.utc) + timedelta(seconds=wait)
-        return resolved
+        *,
+        contacts_map: Optional[dict[str, list[Any]]] = None,
+        global_msgs: Optional[dict[str, tuple[list[Any], list[Any]]]] = None,
+        channel_posts_map: Optional[dict[str, tuple[list[Any], list[Any]]]] = None,
+        story_posts_map: Optional[dict[str, list[Any]]] = None,
+        recommendations_map: Optional[dict[int, list[Any]]] = None,
+        full_map: Optional[dict[int, Any]] = None,
+        resolve_map: Optional[dict[str, Any]] = None,
+        messages_map: Optional[dict[int, list[Any]]] = None,
+        rpc_hook: Optional[Any] = None,
+    ) -> None:
+        self.contacts_map = contacts_map or {}
+        self.global_msgs = global_msgs or {}
+        self.channel_posts_map = channel_posts_map or {}
+        self.story_posts_map = story_posts_map or {}
+        self.recommendations_map = recommendations_map or {}
+        self.full_map = full_map or {}
+        self.resolve_map = resolve_map or {}
+        self.messages_map = messages_map or {}
+        self.rpc_hook = rpc_hook
 
-    @staticmethod
-    def _failure(exc: BaseException, prefix: str, *, retryable: Optional[bool] = None) -> TaskFailure:
-        wait = flood_wait_seconds(exc)
-        if wait:
-            return TaskFailure(
-                f"{prefix}：{describe_exception(exc)}",
-                retryable=True,
-                requeue_after=wait + 1,
+        self.calls: list[tuple[str, Any]] = []
+        self.iter_messages_calls: list[tuple[int, int]] = []
+
+    async def __call__(self, req: Any) -> Any:
+        req_name = type(req).__name__
+        self.calls.append((req_name, req))
+        if self.rpc_hook is not None:
+            self.rpc_hook(req_name, req)
+
+        if isinstance(req, functions.contacts.SearchRequest):
+            chats = self.contacts_map.get(req.q, [])
+            return SimpleNamespace(chats=list(chats), users=[])
+
+        if isinstance(req, functions.messages.SearchGlobalRequest):
+            chats, msgs = self.global_msgs.get(req.q, ([], []))
+            return SimpleNamespace(chats=list(chats), messages=list(msgs))
+
+        if isinstance(req, functions.channels.SearchPostsRequest):
+            chats, msgs = self.channel_posts_map.get(str(req.hashtag or ""), ([], []))
+            return SimpleNamespace(chats=list(chats), messages=list(msgs))
+
+        stories_cls = getattr(getattr(functions, "stories", None), "SearchPostsRequest", None)
+        if stories_cls is not None and isinstance(req, stories_cls):
+            chats = self.story_posts_map.get(str(req.hashtag or ""), [])
+            return SimpleNamespace(chats=list(chats), posts=[])
+
+        if isinstance(req, functions.channels.GetChannelRecommendationsRequest):
+            cid = int(getattr(req.channel, "id", 0) or 0)
+            chats = self.recommendations_map.get(cid, [])
+            return SimpleNamespace(chats=list(chats))
+
+        if isinstance(req, functions.channels.GetFullChannelRequest):
+            cid = int(getattr(req.channel, "id", 0) or 0)
+            return self.full_map.get(cid, _make_full())
+
+        if isinstance(req, functions.contacts.ResolveUsernameRequest):
+            uname = str(req.username or "").casefold()
+            chat = self.resolve_map.get(uname)
+            return SimpleNamespace(chats=[chat] if chat is not None else [], users=[])
+
+        raise AssertionError(f"Unexpected TL request: {req_name}")
+
+    async def iter_messages(self, entity: Any, limit: int = 5):
+        cid = int(getattr(entity, "id", 0) or 0)
+        self.iter_messages_calls.append((cid, limit))
+        msgs = self.messages_map.get(cid, [])
+        if isinstance(msgs, BaseException):
+            raise msgs
+        for msg in msgs[:limit]:
+            yield msg
+
+
+def _make_mock_http(routes: dict[str, tuple[int, str]]) -> httpx.AsyncClient:
+    def _handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url in routes:
+            status, body = routes[url]
+            return httpx.Response(status, text=body)
+        return httpx.Response(404, text="")
+
+    return httpx.AsyncClient(transport=httpx.MockTransport(_handler))
+
+
+# ---------------------------------------------------------------- 1. 单元测试
+
+
+def test_build_hashtags_and_schema() -> None:
+    tags = build_hashtags(
+        ["#Forex Trading", "黄金 交流群", "เทรดทองคำ ไทย", "a", "forex trading", "XAU/USD!"],
+        limit=8,
+    )
+    assert all(not t.startswith("#") and " " not in t for t in tags), tags
+    assert all(2 <= len(t) <= 32 for t in tags), tags
+    lowered = {t.casefold() for t in tags}
+    assert {"forex", "trading", "forextrading", "黄金", "交流群", "เทรดทองคำ", "ไทย", "xauusd"}.issubset(lowered), tags
+    assert len(lowered) == len(tags), f"case-insensitive duplicates found: {tags}"
+    assert "a" not in lowered, tags
+    assert len(tags) <= 8
+
+    # PreciseSearchRequest 只保留 7 个核心字段，且容忍前端旧字段（extra="ignore"）
+    req = PreciseSearchRequest(
+        keywords=["forex"],
+        country="TH",
+        languages=["th", "en"],
+        min_members=50,
+        active_only=True,
+        candidate_links=["https://t.me/forex_th"],
+        dispatch="round_robin",
+        # 旧版冗余字段必须被静默忽略
+        ai_expand=True,
+        expand_external_web=True,
+        allow_paid_channel_posts=True,
+    )
+    assert req.keywords == ["forex"]
+    assert req.active_only is True
+    assert not hasattr(req, "ai_expand")
+    assert not hasattr(req, "expand_external_web")
+    assert not hasattr(req, "allow_paid_channel_posts")
+
+
+def test_screen_discussion_group_rules() -> None:
+    cfg_active = SearchConfig.from_payload({"keywords": ["forex"], "min_members": 50, "active_only": True})
+    cfg_all = SearchConfig.from_payload({"keywords": ["forex"], "min_members": 50, "active_only": False})
+
+    # 1) 广播频道 -> rejected
+    ch = FakeChannel(101, "Forex News", username="forex_news", megagroup=False, broadcast=True, participants_count=500)
+    res = screen_discussion_group(Candidate(chat_id=101, chat=ch), cfg_active)
+    assert res.status == "rejected" and res.is_supergroup is False
+
+    # 2) 无用户名且无邀请链接 -> rejected
+    priv = FakeChannel(102, "Private Forex", username=None, megagroup=True, participants_count=200)
+    res = screen_discussion_group(Candidate(chat_id=102, chat=priv), cfg_all)
+    assert res.status == "rejected" and "无公开用户名" in res.reasons[0]
+
+    # 带邀请链接则可达 -> accepted (active_only=False)
+    res = screen_discussion_group(
+        Candidate(chat_id=102, chat=priv, invite_link="https://t.me/+abcDEF123"), cfg_all
+    )
+    assert res.status == "accepted"
+
+    # 3) 禁言/只读群 -> rejected
+    ro = FakeChannel(
+        103, "Forex Readonly", username="forex_ro", megagroup=True, participants_count=300, send_messages_banned=True
+    )
+    res = screen_discussion_group(Candidate(chat_id=103, chat=ro), cfg_all)
+    assert res.status == "rejected" and res.send_permission == "restricted"
+
+    # 4) 成员数低于门槛 -> rejected
+    small = FakeChannel(104, "Forex Small", username="forex_small", megagroup=True, participants_count=20)
+    res = screen_discussion_group(Candidate(chat_id=104, chat=small), cfg_all)
+    assert res.status == "rejected" and "成员数低于门槛" in res.reasons[0]
+
+    # 5) active_only=True：近90天有消息 -> accepted；近90天无消息 -> rejected；未验活 -> needs_review
+    good = FakeChannel(105, "Forex Traders", username="forex_traders", megagroup=True, participants_count=300)
+    r_act = screen_discussion_group(
+        Candidate(
+            chat_id=105,
+            chat=good,
+            activity={"checked": True, "total_sampled": 5, "recent_7d": 2, "recent_90d": 5},
+        ),
+        cfg_active,
+    )
+    assert r_act.status == "accepted" and r_act.relevance_score > 0
+
+    r_dead = screen_discussion_group(
+        Candidate(
+            chat_id=105,
+            chat=good,
+            activity={"checked": True, "total_sampled": 5, "recent_7d": 0, "recent_90d": 0},
+        ),
+        cfg_active,
+    )
+    assert r_dead.status == "rejected" and "近90天无发言" in r_dead.reasons[0]
+
+    r_unchecked = screen_discussion_group(Candidate(chat_id=105, chat=good), cfg_active)
+    assert r_unchecked.status == "needs_review" and "未完成活跃度校验" in r_unchecked.reasons[0]
+
+    # active_only=False -> 不需验活直接 accepted
+    r_no_act = screen_discussion_group(Candidate(chat_id=105, chat=good), cfg_all)
+    assert r_no_act.status == "accepted"
+
+
+# ---------------------------------------------------------------- 2. 免费通道 + 频道滚雪球顺序 + HTTP 预筛
+
+
+async def test_free_channels_stories_snowball_order_and_tme_http() -> None:
+    # 初始频道种子（来自 contacts.Search）
+    seed_ch = FakeChannel(
+        1001, "Forex Signals Hub", username="forex_hub_ch", megagroup=False, broadcast=True, participants_count=5000
+    )
+    # 通过 GetChannelRecommendations 发现的新频道（必须在 Step C 拆出它的 linked_chat！）
+    rec_ch = FakeChannel(
+        1002, "Gold Signals Daily", username="gold_daily_ch", megagroup=False, broadcast=True, participants_count=8000
+    )
+    # rec_ch 绑定的公开讨论超级群（关键顺序断言对象）
+    rec_linked_group = FakeChannel(
+        2002, "Gold Signals Discussion", username="gold_daily_chat", megagroup=True, participants_count=900
+    )
+    # 通过免费 channels.SearchPosts(hashtag=...) 发现的超级群 + 频道种子
+    post_group = FakeChannel(
+        2003, "Forex Hashtag Chat", username="forex_tag_chat", megagroup=True, participants_count=400
+    )
+    post_ch = FakeChannel(
+        1003, "Forex Tag Channel", username="forex_tag_ch", megagroup=False, broadcast=True, participants_count=2000
+    )
+    # 通过免费 stories.SearchPosts(hashtag=...) 发现的频道种子及其讨论组
+    story_ch = FakeChannel(
+        1004, "Forex Story Channel", username="forex_story_ch", megagroup=False, broadcast=True, participants_count=1500
+    )
+    story_linked_group = FakeChannel(
+        2004, "Forex Story Discussion", username="forex_story_chat", megagroup=True, participants_count=350
+    )
+    # 通过 t.me/s/ 外链 + t.me 预筛后 ResolveUsername 得到的真实群
+    resolved_group = FakeChannel(
+        2005, "Forex Live Group", username="forex_live_grp", megagroup=True, participants_count=600
+    )
+    # HTTP 500 fail-open 后 ResolveUsername 得到的群
+    failopen_group = FakeChannel(
+        2006, "Forex FailOpen Group", username="forex_failopen_grp", megagroup=True, participants_count=220
+    )
+
+    http_routes = {
+        # Step B: t.me/s/forex_hub_ch 返回 4 个外链：真实群、纯频道、死链、fail-open 群
+        "https://t.me/s/forex_hub_ch": (
+            200,
+            """
+            <div class="tgme_widget_message_text">
+              Join our chat https://t.me/forex_live_grp
+              Also channel https://t.me/pure_broadcast_only
+              Dead link https://t.me/dead_link_xyz
+              Backup https://t.me/forex_failopen_grp
+            </div>
+            """,
+        ),
+        "https://t.me/s/gold_daily_ch": (200, "<div></div>"),
+        "https://t.me/s/forex_tag_ch": (200, "<div></div>"),
+        "https://t.me/s/forex_story_ch": (200, "<div></div>"),
+        # Step D: t.me/<username> 预筛页面
+        "https://t.me/forex_live_grp": (
+            200,
+            """
+            <div class="tgme_page_title"><span>Forex Live Group</span></div>
+            <div class="tgme_page_extra">600 members, 32 online</div>
+            <div class="tgme_page_description">Active forex discussion</div>
+            """,
+        ),
+        "https://t.me/pure_broadcast_only": (
+            200,
+            """
+            <div class="tgme_page_title"><span>Pure Broadcast</span></div>
+            <div class="tgme_page_extra">12 000 subscribers</div>
+            """,
+        ),
+        "https://t.me/dead_link_xyz": (
+            200,
+            "<html><body><div class='tgme_page_description'>If you have Telegram, you can contact @dead_link_xyz</div></body></html>",
+        ),
+        "https://t.me/forex_failopen_grp": (500, "Internal Server Error"),
+        # post 消息里抽出的额外外链（同样指向真实群）
+        "https://t.me/forex_post_link_grp": (
+            200,
+            """
+            <div class="tgme_page_title"><span>Post Linked Group</span></div>
+            <div class="tgme_page_extra">250 members</div>
+            """,
+        ),
+    }
+
+    post_link_group = FakeChannel(
+        2007, "Post Linked Group", username="forex_post_link_grp", megagroup=True, participants_count=250
+    )
+
+    client = FakeTelethonClient(
+        contacts_map={"forex": [seed_ch]},
+        channel_posts_map={
+            "forex": (
+                [post_group, post_ch],
+                [_make_msg("Check out https://t.me/forex_post_link_grp for discussion")],
             )
-        if retryable is None:
-            retryable = is_network_error(exc)
-        return TaskFailure(f"{prefix}：{describe_exception(exc)}", retryable=retryable)
-
-
-def _make_account_and_task(payload: dict[str, Any]):
-    account_id = uuid.uuid4()
-    account = SimpleNamespace(
-        id=account_id,
-        status=AccountStatus.healthy,
-        status_reason="",
-        last_error="",
-        flood_until=None,
-        last_checked_at=None,
-    )
-    task = SimpleNamespace(id=uuid.uuid4(), account_id=account_id, payload=payload, result=None)
-    return account, task
-
-
-async def _noop_sleep(*_args: Any, **_kwargs: Any) -> None:
-    return None
-
-
-async def test_helpers_and_ai_fallback() -> None:
-    assert worker_gi.GroupIntelMixin._shard_list([0, 1, 2, 3, 4], 0, 2) == [0, 2, 4]
-    assert worker_gi.GroupIntelMixin._shard_list([0, 1, 2, 3, 4], 1, 2) == [1, 3]
-
-    # participants_count=0 且未拉 GetFullChannel 时应返回 None（未知规模，不误扣小群分）
-    assert worker_gi.GroupIntelMixin._chat_members_of(SimpleNamespace(participants_count=0)) is None
-    assert (
-        worker_gi.GroupIntelMixin._chat_members_of(
-            SimpleNamespace(participants_count=0),
-            full_chat=SimpleNamespace(participants_count=0),
-        )
-        == 0
-    )
-    assert (
-        worker_gi.GroupIntelMixin._chat_members_of(
-            SimpleNamespace(participants_count=0),
-            tme_info={"member_count": 0},
-        )
-        == 0
+        },
+        story_posts_map={"forex": [story_ch]},
+        recommendations_map={1001: [rec_ch]},
+        full_map={
+            1002: _make_full(linked_chat_id=2002, chats=[rec_linked_group]),
+            1004: _make_full(linked_chat_id=2004, chats=[story_linked_group]),
+            2002: _make_full(about="Gold forex chat", participants_count=900),
+            2003: _make_full(about="Forex hashtag chat", participants_count=400),
+            2004: _make_full(about="Forex story chat", participants_count=350),
+            2005: _make_full(about="Forex live chat", participants_count=600),
+            2006: _make_full(about="Forex failopen chat", participants_count=220),
+            2007: _make_full(about="Post linked chat", participants_count=250),
+        },
+        resolve_map={
+            "forex_live_grp": resolved_group,
+            "forex_failopen_grp": failopen_group,
+            "forex_post_link_grp": post_link_group,
+        },
+        messages_map={
+            2002: [_make_msg("hi", days_ago=1)],
+            2003: [_make_msg("hello", days_ago=2)],
+            2004: [_make_msg("story chat", days_ago=3)],
+            2005: [_make_msg("live chat", days_ago=1)],
+            2006: [_make_msg("failopen active", days_ago=4)],
+            2007: [_make_msg("from post link", days_ago=2)],
+        },
     )
 
-    orig_enabled = settings.ai_enabled
-    orig_key = settings.ai_api_key
-    try:
-        settings.ai_enabled = False
-        settings.ai_api_key = ""
-        extra, note_expand = await expand_queries_with_ai(["Forex Thailand"], country="TH", languages=["th"])
-        reviews, note_review = await review_candidates_with_ai(
-            [{"tg_chat_id": 1, "title": "Forex TH", "about": ""}],
-            keywords=["Forex Thailand"],
+    async with _make_mock_http(http_routes) as http_client:
+        worker = FakeWorker(client, http_client=http_client)
+        session = FakeSession()
+        account = SimpleNamespace(id=uuid.uuid4())
+        task = SimpleNamespace(
+            id=uuid.uuid4(),
+            payload={"keywords": ["forex"], "min_members": 100, "active_only": True},
         )
-        assert extra == [] and note_expand and "降级" in note_expand, note_expand
-        assert reviews == {} and note_review and "降级" in note_review, note_review
-    finally:
-        settings.ai_enabled = orig_enabled
-        settings.ai_api_key = orig_key
+        res = await worker._search_groups(session, task, account)
+
+    # 断言 1：channels.SearchPostsRequest 严格使用免费 hashtag，绝不传 query 或 allow_paid_stars
+    post_reqs = [req for name, req in client.calls if name == "SearchPostsRequest" and isinstance(req, functions.channels.SearchPostsRequest)]
+    assert len(post_reqs) >= 1, "expected channels.SearchPostsRequest calls"
+    for req in post_reqs:
+        assert req.hashtag == "forex"
+        assert req.query is None, f"paid query must be None, got {req.query!r}"
+        assert req.allow_paid_stars is None, f"allow_paid_stars must be None, got {req.allow_paid_stars!r}"
+
+    # 断言 2：stories.SearchPostsRequest 被调用并发现 story_ch -> 拆出 story_linked_group
+    stories_cls = getattr(getattr(functions, "stories", None), "SearchPostsRequest", None)
+    if stories_cls is not None:
+        story_reqs = [req for _, req in client.calls if isinstance(req, stories_cls)]
+        assert len(story_reqs) >= 1 and story_reqs[0].hashtag == "forex"
+        assert 2004 in session.matches and session.matches[2004]["status"] == "accepted"
+
+    # 断言 3：关键顺序——GetChannelRecommendations(1001) 必须在 GetFullChannel(1002) 之前，
+    # 且同一次运行内直接拆出并 accepted rec_linked_group (2002)！
+    rec_idx = next(
+        i
+        for i, (name, req) in enumerate(client.calls)
+        if name == "GetChannelRecommendationsRequest" and getattr(req.channel, "id", None) == 1001
+    )
+    full_rec_idx = next(
+        i
+        for i, (name, req) in enumerate(client.calls)
+        if name == "GetFullChannelRequest" and getattr(req.channel, "id", None) == 1002
+    )
+    assert rec_idx < full_rec_idx, f"Recommendations ({rec_idx}) must run before GetFullChannel ({full_rec_idx})"
+    assert 2002 in session.matches and session.matches[2002]["status"] == "accepted"
+    assert SearchSource.LINKED_CHAT.value in session.matches[2002]["discovery_sources"]
+
+    # 断言 4：t.me/s/forex_hub_ch 成功零 RPC 抓到外链，因此不应对 seed_ch (1001) 调用 iter_messages
+    assert all(cid != 1001 for cid, _ in client.iter_messages_calls), (
+        f"seed_ch 1001 had HTTP links and must not fallback to iter_messages: {client.iter_messages_calls}"
+    )
+
+    # 断言 5：t.me 预筛过滤掉了死链 (dead_link_xyz) 和纯广播频道 (pure_broadcast_only)，不消耗 ResolveUsername
+    resolved_usernames = [
+        str(req.username).casefold()
+        for name, req in client.calls
+        if name == "ResolveUsernameRequest"
+    ]
+    assert "dead_link_xyz" not in resolved_usernames
+    assert "pure_broadcast_only" not in resolved_usernames
+    assert "forex_live_grp" in resolved_usernames
+    assert "forex_failopen_grp" in resolved_usernames  # HTTP 500 fail-open
+    assert "forex_post_link_grp" in resolved_usernames  # 来自 channels.SearchPosts 消息文本
+    assert res["metrics"]["tme_skipped"] == 2
+    assert {2002, 2003, 2005, 2006, 2007}.issubset(set(session.profiles.keys()))
 
 
-async def test_expand_from_messages_tme_and_flood() -> None:
-    orig_sleep = worker_gi.sleep_human
-    orig_http = worker_gi.httpx.AsyncClient
-    worker_gi.sleep_human = _noop_sleep
-    try:
-        resolved_usernames: list[str] = []
+async def test_tme_helpers_directly() -> None:
+    seed = FakeChannel(9001, "Hub", username="hub_ch", megagroup=False, broadcast=True)
+    routes = {
+        "https://t.me/s/hub_ch": (
+            200,
+            "<div class='tgme_widget_message_text'>https://t.me/hub_ch https://t.me/grp_ok https://t.me/+InviteHash99</div>",
+        ),
+        "https://t.me/grp_ok": (
+            200,
+            "<div class='tgme_page_title'>OK Group</div><div class='tgme_page_extra'>120 members</div>",
+        ),
+        "https://t.me/chan_skip": (
+            200,
+            "<div class='tgme_page_title'>Chan</div><div class='tgme_page_extra'>500 subscribers</div>",
+        ),
+        "https://t.me/dead_skip": (200, "<html></html>"),
+    }
+    async with _make_mock_http(routes) as http_client:
+        by_seed, stats = await harvest_tme_channel_links([seed], http_client=http_client)
+        assert 9001 in by_seed
+        vals = {lk.value for lk in by_seed[9001]}
+        assert "hub_ch" not in vals  # 自引用过滤
+        assert "grp_ok" in vals and "InviteHash99" in vals
+        assert stats["tme_errors"] == 0
 
-        class _Client:
-            async def iter_messages(self, _seed: Any, limit: int = 50):
-                if False:
-                    yield None
-
-            async def __call__(self, req: Any) -> Any:
-                if isinstance(req, functions.contacts.ResolveUsernameRequest):
-                    resolved_usernames.append(req.username)
-                    return SimpleNamespace(
-                        chats=[Channel(id=5000 + len(resolved_usernames), title=req.username, username=req.username)]
-                    )
-                return SimpleNamespace(chats=[])
-
-        class _FakeResp:
-            status_code = 200
-            text = (
-                '<div class="tgme_widget_message_text">'
-                '<a href="https://t.me/link_alpha">@link_alpha</a> '
-                '<a href="https://t.me/link_beta">@link_beta</a> '
-                '<a href="https://t.me/link_gamma">@link_gamma</a>'
-                "</div>"
-            )
-
-        class _FakeAsyncHttp:
-            def __init__(self, **_kwargs: Any) -> None:
-                pass
-
-            async def __aenter__(self):
-                return self
-
-            async def __aexit__(self, *_args: Any) -> None:
-                return None
-
-            async def get(self, _url: str):
-                return _FakeResp()
-
-        worker_gi.httpx.AsyncClient = _FakeAsyncHttp
-        harness = _Harness(_Client())
-        metrics = {"message_errors": 0, "message_profiles": 0, "invite_leads": 0}
-        collected_chats: list[tuple[int, str]] = []
-        seeds = [
-            Channel(id=91, title="Seed 1", username="seed_one", megagroup=False, broadcast=True),
-            Channel(id=92, title="Seed 2", username="seed_two", megagroup=False, broadcast=True),
+        links = [
+            ExtractedLink(kind="username", value="grp_ok", url="https://t.me/grp_ok"),
+            ExtractedLink(kind="username", value="chan_skip", url="https://t.me/chan_skip"),
+            ExtractedLink(kind="username", value="dead_skip", url="https://t.me/dead_skip"),
+            ExtractedLink(kind="invite", value="InviteHash99", url="https://t.me/+InviteHash99"),
         ]
-        await harness._expand_from_messages(
-            harness._fake_client,
-            _FakeSession(),
+        kept, skipped = await prescreen_tme_links(links, http_client=http_client)
+        assert skipped == 2
+        assert [lk.value for lk, _ in kept] == ["grp_ok", "InviteHash99"]
+
+
+# ---------------------------------------------------------------- 3. FloodWait + RPC 预算预留 + Savepoint 隔离
+
+
+async def test_floodwait_short_continue_and_long_converge() -> None:
+    grp = FakeChannel(3001, "Forex Active", username="forex_active", megagroup=True, participants_count=300)
+
+    # A) 短限流 (10s <= 60s)：等待后继续执行并完成验活 -> accepted
+    short_triggered = {"done": False}
+
+    def _short_hook(name: str, req: Any) -> None:
+        if name == "SearchGlobalRequest" and not short_triggered["done"]:
+            short_triggered["done"] = True
+            raise _make_flood_wait(10)
+
+    client_short = FakeTelethonClient(
+        contacts_map={"forex": [grp]},
+        full_map={3001: _make_full(about="forex active", participants_count=300)},
+        messages_map={3001: [_make_msg("recent", days_ago=1)]},
+        rpc_hook=_short_hook,
+    )
+    async with _make_mock_http({}) as http_client:
+        worker = FakeWorker(client_short, http_client=http_client)
+        session = FakeSession()
+        res_short = await worker._search_groups(
+            session,
+            SimpleNamespace(id=uuid.uuid4(), payload={"keywords": ["forex"], "active_only": True}),
             SimpleNamespace(id=uuid.uuid4()),
-            seeds,
-            task=SimpleNamespace(id=uuid.uuid4()),
-            query="forex",
-            channel_limit=2,
-            message_limit=20,
-            max_links=2,
-            rng=random.Random(1),
-            metrics=metrics,
-            store_directly=False,
-            on_chat=lambda ch, tag, _sid: collected_chats.append((ch.id, tag)),
-            source_tag="channel_link",
         )
-        assert resolved_usernames == ["link_alpha", "link_beta"], resolved_usernames
-        assert len(collected_chats) == 2 and all(tag == "channel_link" for _, tag in collected_chats)
+    assert res_short["source_stats"]["flood_continues"] == 1
+    assert res_short["source_stats"]["flood_stopped"] == 0
+    assert res_short["accepted"] == 1
+    assert session.matches[3001]["status"] == "accepted"
 
-        # iter_messages 触发 FloodWait 且提供 on_rpc_error 时应立刻中止，不再退回 t.me/s 或继续下个种子
-        http_called = False
+    # B) 长限流 (120s > 60s)：优雅收敛，已有候选落盘（未验活 -> needs_review），写 ai_notes
+    def _long_hook(name: str, req: Any) -> None:
+        if name == "SearchGlobalRequest":
+            raise _make_flood_wait(120)
 
-        class _FailHttp(_FakeAsyncHttp):
-            async def get(self, _url: str):
-                nonlocal http_called
-                http_called = True
-                return _FakeResp()
-
-        class _FloodIterClient(_Client):
-            async def iter_messages(self, _seed: Any, limit: int = 50):
-                raise FloodWaitError(request=None, capture=12)
-                yield None
-
-        worker_gi.httpx.AsyncClient = _FailHttp
-        rpc_errors: list[BaseException] = []
-
-        async def _stop_on_err(exc: BaseException) -> bool:
-            rpc_errors.append(exc)
-            return True
-
-        await _Harness(_FloodIterClient())._expand_from_messages(
-            _FloodIterClient(),
-            _FakeSession(),
+    client_long = FakeTelethonClient(
+        contacts_map={"forex": [grp]},
+        messages_map={3001: [_make_msg("recent", days_ago=1)]},
+        rpc_hook=_long_hook,
+    )
+    async with _make_mock_http({}) as http_client:
+        worker = FakeWorker(client_long, http_client=http_client)
+        session = FakeSession()
+        res_long = await worker._search_groups(
+            session,
+            SimpleNamespace(id=uuid.uuid4(), payload={"keywords": ["forex"], "active_only": True}),
             SimpleNamespace(id=uuid.uuid4()),
-            seeds,
-            task=SimpleNamespace(id=uuid.uuid4()),
-            query="forex",
-            channel_limit=2,
-            message_limit=20,
-            max_links=5,
-            rng=random.Random(1),
-            metrics={"message_errors": 0, "message_profiles": 0, "invite_leads": 0},
-            store_directly=False,
-            on_chat=lambda *_a: None,
-            on_rpc_error=_stop_on_err,
         )
-        assert len(rpc_errors) == 1 and not http_called
-    finally:
-        worker_gi.sleep_human = orig_sleep
-        worker_gi.httpx.AsyncClient = orig_http
+    assert res_long["source_stats"]["flood_stopped"] == 1
+    assert any("120s" in note for note in res_long["ai_notes"]), res_long["ai_notes"]
+    assert 3001 in session.matches and session.matches[3001]["status"] == "needs_review"
 
 
-async def test_shard_ai_symmetry_and_search_global_message_hits() -> None:
-    orig_sleep = worker_gi.sleep_human
-    orig_upsert = worker_gi.upsert_profile
-    orig_ai = worker_gi.expand_queries_with_ai
-    worker_gi.sleep_human = _noop_sleep
-    try:
-        async def _fake_ai(*_args: Any, **_kwargs: Any):
-            return ["th forex community"], ""
+async def test_rpc_budget_reservation_and_savepoint_isolation() -> None:
+    # 预算 25 -> 预留 10 次 RPC 给核验/拆群，发现阶段最多 15 次
+    seed_ch = FakeChannel(4001, "FX Hub", username="fx_hub_budget", megagroup=False, broadcast=True)
+    linked_ok = FakeChannel(4002, "FX Linked OK", username="fx_linked_ok", megagroup=True, participants_count=300)
+    broken_grp = FakeChannel(4003, "FX Broken DB", username="fx_broken_db", megagroup=True, participants_count=200)
 
-        async def _fake_upsert(_session: Any, *, tg_chat_id: int, **_kwargs: Any):
-            return SimpleNamespace(id=uuid.uuid5(uuid.NAMESPACE_DNS, f"chat-{tg_chat_id}"))
+    # 用多个关键词制造大量查询，确保发现阶段触达 discovery_rpc_cap=15 但仍为 linked_chat & 验活留出 10 次
+    keywords = [f"fxkw{i}" for i in range(15)]
+    contacts_map = {keywords[0]: [seed_ch, broken_grp]}
 
-        worker_gi.expand_queries_with_ai = _fake_ai
-        worker_gi.upsert_profile = _fake_upsert
-
-        expected_rule = [
-            q.query
-            for q in expand_queries(["Forex Thailand"], regions=["TH"], languages=["th", "en"], max_queries=20)
-        ]
-
-        queries_by_shard: dict[int, list[str]] = {}
-        saved_matches_by_chat: dict[int, dict[str, Any]] = {}
-
-        class _SearchClient:
-            def __init__(self, shard_idx: int) -> None:
-                self.shard_idx = shard_idx
-                self.contacts_queries: list[str] = []
-
-            async def __call__(self, req: Any) -> Any:
-                if isinstance(req, functions.contacts.SearchRequest):
-                    self.contacts_queries.append(req.q)
-                    return SimpleNamespace(chats=[])
-                if isinstance(req, functions.messages.SearchGlobalRequest):
-                    chat_hit = Channel(
-                        id=1001 + self.shard_idx * 10,
-                        title="Thai Forex Chat",
-                        username=f"thai_fx_{self.shard_idx}",
-                        participants_count=600,
-                    )
-                    chat_nohit = Channel(
-                        id=1002 + self.shard_idx * 10,
-                        title="Unrelated Talk",
-                        username=f"nohit_{self.shard_idx}",
-                        participants_count=600,
-                    )
-                    return SimpleNamespace(
-                        chats=[chat_hit, chat_nohit],
-                        messages=[SimpleNamespace(id=1, peer_id=tl_types.PeerChannel(chat_hit.id), date=datetime.now(tz=timezone.utc))],
-                        next_rate=0,
-                    )
-                if isinstance(req, functions.channels.GetFullChannelRequest):
-                    return SimpleNamespace(
-                        full_chat=SimpleNamespace(about="Forex Thailand traders", participants_count=600, linked_chat_id=None),
-                        chats=[],
-                    )
-                return SimpleNamespace(chats=[])
-
-            async def iter_messages(self, _chat: Any, limit: int = 20):
-                if False:
-                    yield None
-
-        for shard_idx in (0, 1):
-            client = _SearchClient(shard_idx)
-            harness = _Harness(client)
-            session = _FakeSession()
-            account, task = _make_account_and_task(
-                {
-                    "mode": "precise",
-                    "dispatch": "round_robin",
-                    "account_index": shard_idx,
-                    "account_count": 2,
-                    "keywords": ["Forex Thailand"],
-                    "country": "TH",
-                    "languages": ["th", "en"],
-                    "max_queries": 20,
-                    "expand_short_queries": False,
-                    "expand_recommendations": False,
-                    "expand_channel_messages": False,
-                    "scan_joined_groups": False,
-                    "include_linked_groups": False,
-                    "enrich_tme": False,
-                    "verify_activity": False,
-                    "message_search_queries": 1,
-                    "message_search_pages": 1,
-                    "ai_expand": True,
-                }
-            )
-            await harness._search_groups_precise(session, task, account, task.payload)
-            queries_by_shard[shard_idx] = client.contacts_queries
-
-            if shard_idx == 0:
-                for stmt in session.executed:
-                    if getattr(stmt, "table", None) is not None and stmt.table.name == "group_search_matches":
-                        params = {col.key: val.value for col, val in stmt._values.items()}
-                        saved_matches_by_chat[params["tg_chat_id"]] = params
-
-        assert "th forex community" in queries_by_shard[0]
-        assert "th forex community" not in queries_by_shard[1]
-        rule_q0 = [q for q in queries_by_shard[0] if q != "th forex community"]
-        rule_q1 = queries_by_shard[1]
-        assert set(rule_q0) & set(rule_q1) == set(), (rule_q0, rule_q1)
-        assert set(rule_q0) | set(rule_q1) == set(expected_rule)
-
-        # SearchGlobalRequest 未出现在 messages peer_id 的群不能白拿 message_hits
-        assert saved_matches_by_chat[1001]["raw"]["message_hits"] == 1
-        assert saved_matches_by_chat[1002]["raw"]["message_hits"] == 0
-        assert saved_matches_by_chat[1001]["keywords"] == ["Forex Thailand"]
-    finally:
-        worker_gi.sleep_human = orig_sleep
-        worker_gi.upsert_profile = orig_upsert
-        worker_gi.expand_queries_with_ai = orig_ai
-
-
-async def test_flood_wait_and_fatal_auth_handling() -> None:
-    orig_sleep = worker_gi.sleep_human
-    orig_upsert = worker_gi.upsert_profile
-    worker_gi.sleep_human = _noop_sleep
-    try:
-        async def _fake_upsert(_session: Any, *, tg_chat_id: int, **_kwargs: Any):
-            return SimpleNamespace(id=uuid.uuid5(uuid.NAMESPACE_DNS, f"flood-{tg_chat_id}"))
-
-        worker_gi.upsert_profile = _fake_upsert
-
-        # Case A: 第二条查询命中 FloodWait，但已有候选 2001 -> 写 flood_until、跳过后续所有 RPC、仍落库候选
-        class _PartialFloodClient:
-            def __init__(self) -> None:
-                self.search_calls = 0
-                self.other_rpc_calls: list[str] = []
-
-            async def __call__(self, req: Any) -> Any:
-                if isinstance(req, functions.contacts.SearchRequest):
-                    self.search_calls += 1
-                    if self.search_calls == 1:
-                        return SimpleNamespace(
-                            chats=[Channel(id=2001, title="Forex Thailand Chat", username="fx_th_2001")]
-                        )
-                    raise FloodWaitError(request=None, capture=35)
-                self.other_rpc_calls.append(type(req).__name__)
-                return SimpleNamespace(chats=[])
-
-        c1 = _PartialFloodClient()
-        h1 = _Harness(c1)
-        acc1, task1 = _make_account_and_task(
-            {
-                "mode": "precise",
-                "keywords": ["Forex Thailand"],
-                "country": "TH",
-                "languages": ["th", "en"],
-                "max_queries": 10,
-                "expand_short_queries": False,
-                "scan_joined_groups": False,
-                "enrich_tme": False,
-                "search_messages": True,
-                "expand_recommendations": True,
-                "include_linked_groups": True,
-                "verify_activity": True,
-            }
-        )
-        res1 = await h1._search_groups_precise(_FakeSession(), task1, acc1, task1.payload)
-        assert acc1.status == AccountStatus.limited and acc1.flood_until is not None
-        assert c1.other_rpc_calls == [], f"FloodWait 后不应再发后续 RPC：{c1.other_rpc_calls}"
-        assert res1["metrics"].get("flood_wait_seconds") == 35
-        assert res1["candidates"] == 1 and (res1["accepted"] + res1["needs_review"] + res1["rejected"]) == 1
-
-        # Case B: 无候选时命中 FloodWait -> 写 flood_until 并抛可重试 TaskFailure
-        class _EmptyFloodClient:
-            async def __call__(self, _req: Any) -> Any:
-                raise FloodWaitError(request=None, capture=19)
-
-        h2 = _Harness(_EmptyFloodClient())
-        acc2, task2 = _make_account_and_task(
-            {"mode": "precise", "keywords": ["Forex"], "expand_short_queries": False, "scan_joined_groups": False}
-        )
-        try:
-            await h2._search_groups_precise(_FakeSession(), task2, acc2, task2.payload)
-            raise AssertionError("空候选触发 FloodWait 时应抛 TaskFailure")
-        except TaskFailure as exc:
-            assert exc.retryable is True and exc.requeue_after == 20
-            assert acc2.status == AccountStatus.limited and acc2.flood_until is not None
-
-        # Case C: AuthKeyUnregisteredError 应由外层收口标记账号 invalid 并抛不可重试 TaskFailure
-        class _DeadAuthClient:
-            async def __call__(self, _req: Any) -> Any:
-                raise AuthKeyUnregisteredError(request=None)
-
-        h3 = _Harness(_DeadAuthClient())
-        acc3, task3 = _make_account_and_task(
-            {"mode": "precise", "keywords": ["Forex"], "expand_short_queries": False, "scan_joined_groups": False}
-        )
-        try:
-            await h3._search_groups_precise(_FakeSession(), task3, acc3, task3.payload)
-            raise AssertionError("AuthKeyUnregisteredError 应抛 TaskFailure")
-        except TaskFailure as exc:
-            assert exc.retryable is False
-            assert acc3.status == AccountStatus.invalid
-    finally:
-        worker_gi.sleep_human = orig_sleep
-        worker_gi.upsert_profile = orig_upsert
-
-
-async def test_flood_continue_short_wait() -> None:
-    """短限流（≤60s）等待后继续，不应把后面的查询和验活整段跳过。"""
-    orig_sleep = worker_gi.sleep_human
-    orig_upsert = worker_gi.upsert_profile
-    worker_gi.sleep_human = _noop_sleep
-    try:
-        async def _fake_upsert(_session: Any, *, tg_chat_id: int, **_kwargs: Any):
-            return SimpleNamespace(id=uuid.uuid5(uuid.NAMESPACE_DNS, f"short-flood-{tg_chat_id}"))
-
-        worker_gi.upsert_profile = _fake_upsert
-
-        class _ShortFloodClient:
-            def __init__(self) -> None:
-                self.search_calls = 0
-
-            async def __call__(self, req: Any) -> Any:
-                if isinstance(req, functions.contacts.SearchRequest):
-                    self.search_calls += 1
-                    if self.search_calls == 1:
-                        raise FloodWaitError(request=None, capture=5)
-                    return SimpleNamespace(
-                        chats=[
-                            Channel(id=9301, title="Forex Thailand Chat", username="fx_short_9301", participants_count=600)
-                        ]
-                    )
-                if isinstance(req, functions.channels.GetFullChannelRequest):
-                    return SimpleNamespace(
-                        full_chat=SimpleNamespace(about="Forex Thailand traders", participants_count=600, linked_chat_id=None),
-                        chats=[],
-                    )
-                return SimpleNamespace(chats=[])
-
-            async def iter_messages(self, _chat: Any, limit: int = 20):
-                when = datetime.now(tz=timezone.utc)
-                for _ in range(2):
-                    yield SimpleNamespace(date=when, message="hello forex thailand", sender_id=1)
-
-        account, task = _make_account_and_task(
-            {
-                "mode": "precise",
-                "keywords": ["Forex", "Gold"],
-                "country": "TH",
-                "languages": ["th", "en"],
-                "max_queries": 2,
-                "contacts_query_limit": 2,
-                "search_messages": False,
-                "expand_short_queries": False,
-                "scan_joined_groups": False,
-                "expand_recommendations": False,
-                "expand_channel_messages": False,
-                "include_linked_groups": False,
-                "enrich_tme": False,
-                "verify_activity": True,
-                "activity_check_limit": 5,
-                "simple_screen": True,
-            }
-        )
-        client = _ShortFloodClient()
-        res = await _Harness(client)._search_groups_precise(_FakeSession(), task, account, task.payload)
-
-        assert client.search_calls >= 2, "短限流后应继续执行下一条查询"
-        assert res["source_stats"]["flood_continues"] == 1, res["source_stats"]
-        assert res["source_stats"]["flood_stopped"] == 0, res["source_stats"]
-        assert res["metrics"]["activity_checked"] == 1, res["metrics"]
-        assert res["accepted"] == 1, res
-    finally:
-        worker_gi.sleep_human = orig_sleep
-        worker_gi.upsert_profile = orig_upsert
-
-
-async def test_step5_savepoint_isolation() -> None:
-    orig_sleep = worker_gi.sleep_human
-    orig_upsert = worker_gi.upsert_profile
-    worker_gi.sleep_human = _noop_sleep
-    try:
-        async def _flaky_upsert(_session: Any, *, tg_chat_id: int, **_kwargs: Any):
-            if tg_chat_id == 3001:
-                raise RuntimeError("simulated db constraint failure")
-            return SimpleNamespace(id=uuid.uuid5(uuid.NAMESPACE_DNS, f"sp-{tg_chat_id}"))
-
-        worker_gi.upsert_profile = _flaky_upsert
-
-        class _TwoChatClient:
-            async def __call__(self, req: Any) -> Any:
-                if isinstance(req, functions.contacts.SearchRequest):
-                    return SimpleNamespace(
-                        chats=[
-                            Channel(id=3001, title="Forex Thailand Broken", username="broken_3001"),
-                            Channel(id=3002, title="Forex Thailand Good", username="good_3002"),
-                        ]
-                    )
-                if isinstance(req, functions.channels.GetFullChannelRequest):
-                    return SimpleNamespace(
-                        full_chat=SimpleNamespace(about="Forex Thailand traders", participants_count=600, linked_chat_id=None),
-                        chats=[],
-                    )
-                return SimpleNamespace(chats=[])
-
-        session = _FakeSession()
-        harness = _Harness(_TwoChatClient())
-        account, task = _make_account_and_task(
-            {
-                "mode": "precise",
-                "keywords": ["Forex Thailand"],
-                "country": "TH",
-                "languages": ["th", "en"],
-                "max_queries": 1,
-                "expand_short_queries": False,
-                "search_messages": False,
-                "scan_joined_groups": False,
-                "expand_recommendations": False,
-                "expand_channel_messages": False,
-                "include_linked_groups": False,
-                "enrich_tme": False,
-                "verify_activity": False,
-                # simple_screen 默认 True，会把没有活跃度数据的群压成 needs_review；
-                # 这里要验证的是「一个群写库失败不影响另一个」，必须走 accepted → upsert。
-                "simple_screen": False,
-            }
-        )
-        res = await harness._search_groups_precise(session, task, account, task.payload)
-        assert session.savepoints_entered == 2
-        assert session.savepoints_rolled_back == 1
-        assert res["metrics"].get("persist_errors") == 1
-        assert res["accepted"] + res["needs_review"] + res["rejected"] == 1
-    finally:
-        worker_gi.sleep_human = orig_sleep
-        worker_gi.upsert_profile = orig_upsert
-
-
-async def test_external_web_adapters() -> None:
-    assert validate_external_url("https://public.example/search")[0]
-    assert not validate_external_url("http://127.0.0.1:8080")[0]
-    assert not validate_external_url("http://10.0.0.8/metadata")[0]
-    assert not validate_external_url("http://localhost/admin")[0]
-
-    orig_flags = (
-        settings.external_search_enabled,
-        settings.external_search_engine_provider,
-        settings.external_search_engine_api_key,
-        settings.external_search_engine_base_url,
-        settings.external_search_directory_provider,
-        settings.external_search_directory_base_url,
-        settings.external_search_directory_api_key,
-        settings.external_search_seed_urls,
+    client = FakeTelethonClient(
+        contacts_map=contacts_map,
+        full_map={
+            4001: _make_full(linked_chat_id=4002, chats=[linked_ok]),
+            4002: _make_full(about="fx linked", participants_count=300),
+            4003: _make_full(about="fx broken", participants_count=200),
+        },
+        messages_map={
+            4002: [_make_msg("active!", days_ago=1)],
+            4003: [_make_msg("active!", days_ago=1)],
+        },
     )
-    try:
-        # 1. 全局未开启时直接跳过并给出说明
-        settings.external_search_enabled = False
-        res_off = await fetch_external_candidates(["Forex Thailand"])
-        assert res_off.links == [] and res_off.queries_run == 0
-        assert any("EXTERNAL_SEARCH_ENABLED" in n for n in res_off.notes), res_off.notes
-
-        # max_candidates=0 must short-circuit before any adapter HTTP request.
-        settings.external_search_enabled = True
-        settings.external_search_seed_urls = "https://seed.example/disabled"
-        zero_requests = 0
-
-        def _zero_handler(_req: httpx.Request) -> httpx.Response:
-            nonlocal zero_requests
-            zero_requests += 1
-            raise AssertionError("max_candidates=0 must not issue HTTP requests")
-
-        async with httpx.AsyncClient(transport=httpx.MockTransport(_zero_handler)) as http:
-            res_zero = await fetch_external_candidates(
-                ["Forex Thailand"], max_candidates=0, adapters=(SeedManifestAdapter(),), client=http
-            )
-        assert res_zero.links == [] and res_zero.queries_run == 0
-        assert zero_requests == 0
-
-        # Every configured seed URL is requested until the outer candidate cap stops an adapter.
-        seed_urls = [f"https://seed.example/{index}" for index in range(18)]
-        settings.external_search_seed_urls = ",".join(seed_urls)
-        requested_urls: list[str] = []
-        # 2. 不支持的搜索引擎 provider 与未允许付费 API 校验
-        settings.external_search_enabled = True
-        settings.external_search_engine_provider = "unknown_provider"
-        settings.external_search_directory_base_url = ""
-        settings.external_search_seed_urls = ""
-        res_bad = await fetch_external_candidates(["Forex Thailand"])
-        assert res_bad.queries_run == 0 and any("不支持" in n for n in res_bad.notes), res_bad.notes
-
-        settings.external_search_engine_provider = "serper"
-        settings.external_search_engine_api_key = "dummy-paid-key"
-        res_unpaid = await fetch_external_candidates(["Forex Thailand"], allow_paid=False)
-        assert res_unpaid.queries_run == 0 and any("付费" in n for n in res_unpaid.notes), res_unpaid.notes
-
-        # 3. SeedManifestAdapter + 外层 max_candidates 截断，达到上限不再调后续适配器
-        settings.external_search_engine_provider = ""
-        settings.external_search_engine_api_key = ""
-        settings.external_search_seed_urls = "https://seed.example/list"
-        next_adapter_called = False
-
-        class _TrailingAdapter:
-            name = "trailing"
-
-            async def fetch(self, *_args: Any, **_kwargs: Any):
-                nonlocal next_adapter_called
-                next_adapter_called = True
-                return [], [], 0, 1
-
-        transport = httpx.MockTransport(
-            lambda _req: httpx.Response(
-                200,
-                text='<a href="https://t.me/fx_seed_a">A</a> @fx_seed_b https://t.me/+SeedInv999',
-            )
+    async with _make_mock_http({}) as http_client:
+        worker = FakeWorker(client, http_client=http_client)
+        # 模拟 4003 落库失败，验证 savepoint 隔离不会拖垮 4002
+        session = FakeSession(fail_match_chat_ids={4003})
+        res = await worker._search_groups(
+            session,
+            SimpleNamespace(
+                id=uuid.uuid4(),
+                payload={"keywords": keywords, "rpc_budget": 25, "active_only": True},
+            ),
+            SimpleNamespace(id=uuid.uuid4()),
         )
-        async with httpx.AsyncClient(transport=transport) as http:
-            res_ok = await fetch_external_candidates(
-                ["Forex Thailand"],
-                max_candidates=2,
-                adapters=(SearchEngineAdapter(), DirectoryAdapter(), SeedManifestAdapter(), _TrailingAdapter()),
-                client=http,
-            )
-        assert len(res_ok.links) == 2 and res_ok.queries_run == 1, res_ok
-        assert not next_adapter_called, "达到 max_candidates 后不应再调后续适配器"
 
-        settings.external_search_seed_urls = ",".join(seed_urls)
-
-        def _seed_handler(req: httpx.Request) -> httpx.Response:
-            requested_urls.append(str(req.url))
-            return httpx.Response(200, text="没有 Telegram 链接的测试页面")
-
-        async with httpx.AsyncClient(transport=httpx.MockTransport(_seed_handler)) as http:
-            res_all_seeds = await fetch_external_candidates(
-                ["Forex Thailand"],
-                max_candidates=200,
-                adapters=(SeedManifestAdapter(),),
-                client=http,
-            )
-        assert res_all_seeds.queries_run == 18, res_all_seeds
-        assert requested_urls == seed_urls, requested_urls
-    finally:
-        (
-            settings.external_search_enabled,
-            settings.external_search_engine_provider,
-            settings.external_search_engine_api_key,
-            settings.external_search_engine_base_url,
-            settings.external_search_directory_provider,
-            settings.external_search_directory_base_url,
-            settings.external_search_directory_api_key,
-            settings.external_search_seed_urls,
-        ) = orig_flags
+    assert res["metrics"]["rpc_used"] <= 25
+    assert any("保留" in note for note in res["ai_notes"]), res["ai_notes"]
+    assert res["metrics"]["linked_found"] == 1
+    assert res["metrics"]["persist_errors"] == 1
+    assert session.rollbacks >= 1
+    assert 4002 in session.matches and session.matches[4002]["status"] == "accepted"
+    assert 4002 in session.profiles
+    assert 4003 not in session.matches and 4003 not in session.profiles
 
 
-async def test_external_web_and_unverified_pending() -> None:
-    orig_sleep = worker_gi.sleep_human
-    orig_upsert = worker_gi.upsert_profile
-    orig_ext = worker_gi.fetch_external_candidates
-    worker_gi.sleep_human = _noop_sleep
-    try:
-        async def _fake_upsert(_session: Any, *, tg_chat_id: int, **_kwargs: Any):
-            return SimpleNamespace(id=uuid.uuid5(uuid.NAMESPACE_DNS, f"ext-{tg_chat_id}"))
-
-        async def _fake_ext(*_args: Any, **_kwargs: Any):
-            from app.services.external_group_sources import ExternalCandidateHit, ExternalFetchResult
-            from app.services.group_discovery import ExtractedLink
-
-            return ExternalFetchResult(
-                links=[
-                    ExtractedLink("username", "ext_ok_group", "https://t.me/ext_ok_group"),
-                    ExtractedLink("username", "ext_missing", "https://t.me/ext_missing"),
-                ],
-                hits=[
-                    ExternalCandidateHit("username", "ext_ok_group", "https://t.me/ext_ok_group", "seed_manifest", "forex"),
-                    ExternalCandidateHit("username", "ext_missing", "https://t.me/ext_missing", "seed_manifest", "forex"),
-                ],
-                notes=[],
-                errors=0,
-                queries_run=1,
-            )
-
-        worker_gi.upsert_profile = _fake_upsert
-        worker_gi.fetch_external_candidates = _fake_ext
-
-        class _ResolveExtClient:
-            async def __call__(self, req: Any) -> Any:
-                if isinstance(req, functions.contacts.ResolveUsernameRequest):
-                    if req.username == "ext_ok_group":
-                        return SimpleNamespace(
-                            chats=[Channel(id=5501, title="Forex Thailand Verified", username="ext_ok_group", participants_count=600)]
-                        )
-                    return SimpleNamespace(chats=[])
-                if isinstance(req, functions.channels.GetFullChannelRequest):
-                    return SimpleNamespace(
-                        full_chat=SimpleNamespace(about="Forex Thailand traders", participants_count=600, linked_chat_id=None),
-                        chats=[],
-                    )
-                return SimpleNamespace(chats=[])
-
-        session = _FakeSession()
-        account, task = _make_account_and_task(
-            {
-                "mode": "precise",
-                "keywords": ["Forex Thailand"],
-                "country": "TH",
-                "languages": ["th", "en"],
-                "enable_contacts_search": False,
-                "search_messages": False,
-                "expand_short_queries": False,
-                "scan_joined_groups": False,
-                "expand_recommendations": False,
-                "expand_channel_messages": False,
-                "include_linked_groups": False,
-                "enrich_tme": False,
-                "verify_activity": False,
-                "simple_screen": False,
-                "expand_external_web": True,
-            }
-        )
-        res = await _Harness(_ResolveExtClient())._search_groups_precise(session, task, account, task.payload)
-        assert res["candidates"] == 1 and res["accepted"] == 1
-        assert len(res["pending_candidates"]) == 1
-        assert res["pending_candidates"][0]["value"] == "ext_missing"
-        assert res["pending_candidates"][0]["status_label"] == "外部发现，尚未验证"
-        assert res["source_stats"]["unverified_pending"] == 1
-
-        saved_raws = [
-            {col.key: val.value for col, val in stmt._values.items()}
-            for stmt in session.executed
-            if getattr(stmt, "table", None) is not None and stmt.table.name == "group_search_matches"
-        ]
-        assert saved_raws[0]["raw"]["verification_tier"] == "external_verified"
-        assert "外部发现，Telegram已验证" in saved_raws[0]["reasons"]
-    finally:
-        worker_gi.sleep_human = orig_sleep
-        worker_gi.upsert_profile = orig_upsert
-        worker_gi.fetch_external_candidates = orig_ext
+# ---------------------------------------------------------------- 4. 批次跨账号去重合并（无 compute_source_trust）
 
 
-async def test_channel_posts_seed_and_stars_fallback() -> None:
-    orig_sleep = worker_gi.sleep_human
-    orig_upsert = worker_gi.upsert_profile
-    worker_gi.sleep_human = _noop_sleep
-    try:
-        async def _fake_upsert(_session: Any, *, tg_chat_id: int, **_kwargs: Any):
-            return SimpleNamespace(id=uuid.uuid5(uuid.NAMESPACE_DNS, f"cp-{tg_chat_id}"))
-
-        worker_gi.upsert_profile = _fake_upsert
-
-        # Case A: SearchPostsRequest 产出广播频道种子 + 贴内公开链接 -> 仅讨论群进精准结果
-        class _PostsClient:
-            def __init__(self) -> None:
-                self.paid_values: list[Optional[int]] = []
-
-            async def __call__(self, req: Any) -> Any:
-                if isinstance(req, functions.channels.SearchPostsRequest):
-                    self.paid_values.append(req.allow_paid_stars)
-                    return SimpleNamespace(
-                        chats=[Channel(id=6101, title="Forex News CH", username="fx_post_seed", megagroup=False, broadcast=True)],
-                        messages=[SimpleNamespace(message="Join discussion https://t.me/post_discuss")],
-                    )
-                if isinstance(req, functions.contacts.ResolveUsernameRequest) and req.username == "post_discuss":
-                    return SimpleNamespace(
-                        chats=[Channel(id=6103, title="Forex Thailand Chat", username="post_discuss", participants_count=700)]
-                    )
-                if isinstance(req, functions.channels.GetFullChannelRequest):
-                    if int(getattr(req.channel, "id", 0)) == 6101:
-                        linked = Channel(id=6102, title="Forex Thailand Linked", username="fx_linked_6102", participants_count=800)
-                        return SimpleNamespace(
-                            full_chat=SimpleNamespace(about="Forex TH", participants_count=5000, linked_chat_id=6102),
-                            chats=[linked],
-                        )
-                    return SimpleNamespace(
-                        full_chat=SimpleNamespace(about="Forex Thailand traders", participants_count=700, linked_chat_id=None),
-                        chats=[],
-                    )
-                return SimpleNamespace(chats=[])
-
-        acc_a, task_a = _make_account_and_task(
-            {
-                "mode": "precise",
-                "keywords": ["Forex Thailand", "Gold Thailand"],
-                "country": "TH",
-                "languages": ["th", "en"],
-                "enable_contacts_search": False,
-                "search_messages": False,
-                "expand_short_queries": False,
-                "scan_joined_groups": False,
-                "expand_recommendations": False,
-                "expand_channel_messages": False,
-                "include_linked_groups": True,
-                "enrich_tme": False,
-                "verify_activity": False,
-                "simple_screen": False,
-                "expand_channel_posts": True,
-                "channel_posts_query_limit": 2,
-                "allow_paid_channel_posts": True,
-                "channel_posts_max_stars": 20,
-            }
-        )
-        posts_client = _PostsClient()
-        res_a = await _Harness(posts_client)._search_groups_precise(_FakeSession(), task_a, acc_a, task_a.payload)
-        assert posts_client.paid_values == [20, None], posts_client.paid_values
-        assert res_a["source_stats"].get("channel_posts_seeds") == 1
-        assert res_a["accepted"] >= 2, res_a
-
-        # Case B: SearchPostsRequest 报权限/Stars异常 -> 降级写入 ai_notes，不影响其他渠道完成
-        class _StarsFailClient:
-            async def __call__(self, req: Any) -> Any:
-                if isinstance(req, functions.channels.SearchPostsRequest):
-                    raise RuntimeError("PREMIUM_ACCOUNT_REQUIRED")
-                if isinstance(req, functions.contacts.SearchRequest):
-                    return SimpleNamespace(
-                        chats=[Channel(id=6201, title="Forex Thailand Talk", username="fx_6201", participants_count=600)]
-                    )
-                if isinstance(req, functions.channels.GetFullChannelRequest):
-                    return SimpleNamespace(
-                        full_chat=SimpleNamespace(about="Forex Thailand discussion", participants_count=600, linked_chat_id=None),
-                        chats=[],
-                    )
-                return SimpleNamespace(chats=[])
-
-        acc_b, task_b = _make_account_and_task(
-            {
-                "mode": "precise",
-                "keywords": ["Forex Thailand"],
-                "country": "TH",
-                "languages": ["th", "en"],
-                "max_queries": 1,
-                "expand_short_queries": False,
-                "search_messages": False,
-                "scan_joined_groups": False,
-                "expand_recommendations": False,
-                "expand_channel_messages": False,
-                "include_linked_groups": False,
-                "enrich_tme": False,
-                "verify_activity": False,
-                "simple_screen": False,
-                "expand_channel_posts": True,
-                "channel_posts_query_limit": 2,
-            }
-        )
-        res_b = await _Harness(_StarsFailClient())._search_groups_precise(_FakeSession(), task_b, acc_b, task_b.payload)
-        assert res_b["source_stats"].get("channel_posts_errors") == 1
-        assert any("Premium / Stars" in n for n in res_b["ai_notes"]), res_b["ai_notes"]
-        assert res_b["accepted"] == 1
-    finally:
-        worker_gi.sleep_human = orig_sleep
-        worker_gi.upsert_profile = orig_upsert
-
-
-async def test_common_chat_graph_and_rpc_budget() -> None:
-    orig_sleep = worker_gi.sleep_human
-    orig_upsert = worker_gi.upsert_profile
-    worker_gi.sleep_human = _noop_sleep
-    try:
-        async def _fake_upsert(_session: Any, *, tg_chat_id: int, **_kwargs: Any):
-            return SimpleNamespace(id=uuid.uuid5(uuid.NAMESPACE_DNS, f"cc-{tg_chat_id}"))
-
-        worker_gi.upsert_profile = _fake_upsert
-
-        class _MemberSession(_FakeSession):
-            def __init__(self, account_id: Any) -> None:
-                super().__init__()
-                self._acc_id = account_id
-
-            async def scalars(self, stmt: Any) -> _FakeScalars:
-                text = str(stmt)
-                if "group_members" in text:
-                    return _FakeScalars(
-                        [
-                            SimpleNamespace(tg_user_id=701, account_id=self._acc_id, username="u701", message_count=5),
-                            SimpleNamespace(tg_user_id=702, account_id=self._acc_id, username=None, message_count=1),
-                        ]
-                    )
-                return _FakeScalars([])
-
-        class _CommonClient:
-            def __init__(self) -> None:
-                self.search_calls = 0
-
-            async def get_input_entity(self, uid: int) -> Any:
-                if uid == 702:
-                    raise ValueError("Could not find the input entity for 702")
-                return tl_types.InputUser(user_id=uid, access_hash=999)
-
-            async def __call__(self, req: Any) -> Any:
-                if isinstance(req, functions.contacts.SearchRequest):
-                    self.search_calls += 1
-                    return SimpleNamespace(chats=[])
-                if isinstance(req, functions.messages.GetCommonChatsRequest):
-                    return SimpleNamespace(
-                        chats=[Channel(id=8101, title="Forex Thailand Common Group", username="fx_common_8101", participants_count=600)]
-                    )
-                if isinstance(req, functions.channels.GetFullChannelRequest):
-                    return SimpleNamespace(
-                        full_chat=SimpleNamespace(about="Forex Thailand talk", participants_count=600, linked_chat_id=None),
-                        chats=[],
-                    )
-                return SimpleNamespace(chats=[])
-
-        acc, task = _make_account_and_task(
-            {
-                "mode": "precise",
-                "keywords": ["Forex Thailand"],
-                "country": "TH",
-                "languages": ["th", "en"],
-                "enable_contacts_search": False,
-                "search_messages": False,
-                "expand_short_queries": False,
-                "scan_joined_groups": False,
-                "expand_recommendations": False,
-                "expand_channel_messages": False,
-                "include_linked_groups": False,
-                "enrich_tme": False,
-                "verify_activity": False,
-                "simple_screen": False,
-                "expand_common_chats": True,
-                "common_chat_user_limit": 5,
-            }
-        )
-        res = await _Harness(_CommonClient())._search_groups_precise(_MemberSession(acc.id), task, acc, task.payload)
-        assert res["source_stats"].get("common_chat_checked") == 1, res["source_stats"]
-        assert res["source_stats"].get("common_chat_graph") == 1, res["source_stats"]
-        assert res["accepted"] == 1
-
-        # 测试单号总 RPC 预算上限（rpc_budget=20 时不得越界并记录 budget_stopped）
-        c_budget = _CommonClient()
-        acc_b, task_b = _make_account_and_task(
-            {
-                "mode": "precise",
-                "keywords": ["Forex Thailand", "Gold Trading", "FX Trade"],
-                "country": "TH",
-                "languages": ["th", "en"],
-                "max_queries": 50,
-                "contacts_query_limit": 50,
-                "rpc_budget": 20,
-                "search_messages": False,
-                "expand_short_queries": False,
-                "scan_joined_groups": False,
-                "expand_recommendations": False,
-                "expand_channel_messages": False,
-                "include_linked_groups": False,
-                "enrich_tme": False,
-                "verify_activity": False,
-                "simple_screen": False,
-            }
-        )
-        res_b = await _Harness(c_budget)._search_groups_precise(_FakeSession(), task_b, acc_b, task_b.payload)
-        assert c_budget.search_calls == 20
-        assert res_b["source_stats"].get("rpc_used") == 20
-        assert res_b["source_stats"].get("budget_stopped") == 1
-        assert any("RPC 预算上限" in n for n in res_b["ai_notes"]), res_b["ai_notes"]
-    finally:
-        worker_gi.sleep_human = orig_sleep
-        worker_gi.upsert_profile = orig_upsert
-
-
-async def test_simple_screen_activity_and_speakable() -> None:
-    """简化筛选：只看近 3 个月有消息 + 可发言；评分门槛与成员数不参与判定。"""
-    orig_sleep = worker_gi.sleep_human
-    orig_upsert = worker_gi.upsert_profile
-    worker_gi.sleep_human = _noop_sleep
-    try:
-        async def _fake_upsert(_session: Any, *, tg_chat_id: int, **_kwargs: Any):
-            return SimpleNamespace(id=uuid.uuid5(uuid.NAMESPACE_DNS, f"simple-{tg_chat_id}"))
-
-        worker_gi.upsert_profile = _fake_upsert
-
-        readonly_group = Channel(
-            id=9103, title="Forex Thailand Readonly", username="fx_readonly_9103", participants_count=600
-        )
-        # Telethon 语义：True = 被禁止，故 send_messages=True 表示默认禁言（只读）
-        readonly_group.default_banned_rights = SimpleNamespace(send_messages=True, send_plain=True)
-
-        class _SimpleScreenClient:
-            async def __call__(self, req: Any) -> Any:
-                if isinstance(req, functions.contacts.SearchRequest):
-                    return SimpleNamespace(
-                        chats=[
-                            Channel(id=9101, title="Forex Thailand Active", username="fx_active_9101", participants_count=600),
-                            Channel(id=9102, title="Forex Thailand Dormant", username="fx_dormant_9102", participants_count=600),
-                            readonly_group,
-                        ]
-                    )
-                if isinstance(req, functions.channels.GetFullChannelRequest):
-                    return SimpleNamespace(
-                        full_chat=SimpleNamespace(about="Forex Thailand traders", participants_count=600, linked_chat_id=None),
-                        chats=[],
-                    )
-                return SimpleNamespace(chats=[])
-
-            async def iter_messages(self, chat: Any, limit: int = 20):
-                dormant = int(getattr(chat, "id", 0)) == 9102
-                when = datetime.now(tz=timezone.utc) - timedelta(days=120 if dormant else 0)
-                for _ in range(2):
-                    yield SimpleNamespace(date=when, text="hello forex thailand")
-
-        account, task = _make_account_and_task(
-            {
-                "mode": "precise",
-                "keywords": ["Forex Thailand"],
-                "country": "TH",
-                "languages": ["th", "en"],
-                "max_queries": 1,
-                "contacts_query_limit": 1,
-                "search_messages": False,
-                "expand_short_queries": False,
-                "scan_joined_groups": False,
-                "expand_recommendations": False,
-                "expand_channel_messages": False,
-                "include_linked_groups": False,
-                "enrich_tme": False,
-                "exclude_readonly": False,
-                "min_members": 5000,
-                "min_relevance_score": 100,
-            }
-        )
-        session = _FakeSession()
-        res = await _Harness(_SimpleScreenClient())._search_groups_precise(session, task, account, task.payload)
-        assert res["accepted"] == 1, res
-        assert res["rejected"] == 2, res
-        assert res["source_stats"].get("readonly") == 1, res["source_stats"]
-
-        saved = {
-            {col.key: val.value for col, val in stmt._values.items()}["tg_chat_id"]: {
-                col.key: val.value for col, val in stmt._values.items()
-            }
-            for stmt in session.executed
-            if getattr(stmt, "table", None) is not None and stmt.table.name == "group_search_matches"
-        }
-        assert saved[9101]["status"] == "accepted"
-        assert saved[9101]["raw"]["activity"]["recent_90d"] == 2
-        assert any("近3个月活跃" in reason for reason in saved[9101]["reasons"])
-        assert saved[9102]["status"] == "rejected"
-        assert "近3个月无消息（疑似沉寂）" in saved[9102]["reasons"]
-        assert saved[9103]["status"] == "rejected"
-        assert "默认权限为只读" in saved[9103]["reasons"]
-    finally:
-        worker_gi.sleep_human = orig_sleep
-        worker_gi.upsert_profile = orig_upsert
-
-
-async def test_simple_screen_flood_score_fallback() -> None:
-    """限流导致验活没跑完时，按评分兜底，不能把整批合格群都判成待确认。"""
-    orig_sleep = worker_gi.sleep_human
-    orig_upsert = worker_gi.upsert_profile
-    worker_gi.sleep_human = _noop_sleep
-    try:
-        async def _fake_upsert(_session: Any, *, tg_chat_id: int, **_kwargs: Any):
-            return SimpleNamespace(id=uuid.uuid5(uuid.NAMESPACE_DNS, f"fallback-{tg_chat_id}"))
-
-        worker_gi.upsert_profile = _fake_upsert
-
-        class _FloodOnActivityClient:
-            def __init__(self) -> None:
-                self.activity_calls = 0
-
-            async def __call__(self, req: Any) -> Any:
-                if isinstance(req, functions.contacts.SearchRequest):
-                    return SimpleNamespace(
-                        chats=[
-                            Channel(id=9201, title="Forex Thailand Active", username="fx_flood_9201", participants_count=600)
-                        ]
-                    )
-                if isinstance(req, functions.channels.GetFullChannelRequest):
-                    return SimpleNamespace(
-                        full_chat=SimpleNamespace(about="Forex Thailand traders", participants_count=600, linked_chat_id=None),
-                        chats=[],
-                    )
-                return SimpleNamespace(chats=[])
-
-            async def iter_messages(self, _chat: Any, limit: int = 20):
-                self.activity_calls += 1
-                raise FloodWaitError(request=None, capture=75)
-                yield  # pragma: no cover
-
-        account, task = _make_account_and_task(
-            {
-                "mode": "precise",
-                "keywords": ["Forex Thailand"],
-                "country": "TH",
-                "languages": ["th", "en"],
-                "max_queries": 1,
-                "contacts_query_limit": 1,
-                "search_messages": False,
-                "expand_short_queries": False,
-                "scan_joined_groups": False,
-                "expand_recommendations": False,
-                "expand_channel_messages": False,
-                "include_linked_groups": False,
-                "enrich_tme": False,
-                "verify_activity": True,
-                "activity_check_limit": 5,
-                "simple_screen": True,
-            }
-        )
-        session = _FakeSession()
-        client = _FloodOnActivityClient()
-        res = await _Harness(client)._search_groups_precise(session, task, account, task.payload)
-        assert client.activity_calls >= 1, "应至少尝试一次验活"
-        assert res["accepted"] == 1, res
-        assert res["needs_review"] == 0, res
-        assert res["source_stats"]["score_fallback"] == 1, res["source_stats"]
-        assert res["source_stats"]["flood_stopped"] == 1, res["source_stats"]
-
-        saved = {
-            {col.key: val.value for col, val in stmt._values.items()}["tg_chat_id"]: {
-                col.key: val.value for col, val in stmt._values.items()
-            }
-            for stmt in session.executed
-            if getattr(stmt, "table", None) is not None and stmt.table.name == "group_search_matches"
-        }
-        assert saved[9201]["status"] == "accepted"
-        assert any("限流/预算不足未验活，按评分保留" in reason for reason in saved[9201]["reasons"])
-    finally:
-        worker_gi.sleep_human = orig_sleep
-        worker_gi.upsert_profile = orig_upsert
-
-
-async def test_simple_screen_budget_score_fallback() -> None:
-    """RPC 预算耗尽导致验活没跑完时，同样按评分兜底。"""
-    orig_sleep = worker_gi.sleep_human
-    orig_upsert = worker_gi.upsert_profile
-    worker_gi.sleep_human = _noop_sleep
-    try:
-        async def _fake_upsert(_session: Any, *, tg_chat_id: int, **_kwargs: Any):
-            return SimpleNamespace(id=uuid.uuid5(uuid.NAMESPACE_DNS, f"budget-{tg_chat_id}"))
-
-        worker_gi.upsert_profile = _fake_upsert
-
-        class _BudgetClient:
-            async def __call__(self, req: Any) -> Any:
-                if isinstance(req, functions.contacts.SearchRequest):
-                    return SimpleNamespace(
-                        chats=[
-                            Channel(id=9401, title="Forex Thailand Active", username="fx_budget_9401", participants_count=600)
-                        ]
-                    )
-                return SimpleNamespace(chats=[], messages=[])
-
-            async def iter_messages(self, _chat: Any, limit: int = 20):
-                when = datetime.now(tz=timezone.utc)
-                for _ in range(2):
-                    yield SimpleNamespace(date=when, message="hello forex thailand", sender_id=1)
-
-        account, task = _make_account_and_task(
-            {
-                "mode": "precise",
-                "keywords": ["Forex Thailand"],
-                "country": "TH",
-                "languages": ["th", "en"],
-                "max_queries": 20,
-                "contacts_query_limit": 1,
-                "rpc_budget": 20,
-                "search_messages": True,
-                "message_search_queries": 20,
-                "message_search_pages": 5,
-                "expand_short_queries": False,
-                "scan_joined_groups": False,
-                "expand_recommendations": False,
-                "expand_channel_messages": False,
-                "include_linked_groups": False,
-                "enrich_tme": False,
-                "verify_activity": True,
-                "activity_check_limit": 5,
-                "simple_screen": True,
-            }
-        )
-        session = _FakeSession()
-        res = await _Harness(_BudgetClient())._search_groups_precise(session, task, account, task.payload)
-
-        assert res["accepted"] == 1, res
-        assert res["source_stats"]["score_fallback"] == 1, res["source_stats"]
-        assert res["source_stats"]["budget_stopped"] == 1, res["source_stats"]
-        assert res["source_stats"]["flood_stopped"] == 0, res["source_stats"]
-
-        saved = {
-            {col.key: val.value for col, val in stmt._values.items()}["tg_chat_id"]: {
-                col.key: val.value for col, val in stmt._values.items()
-            }
-            for stmt in session.executed
-            if getattr(stmt, "table", None) is not None and stmt.table.name == "group_search_matches"
-        }
-        assert saved[9401]["status"] == "accepted"
-        assert any("限流/预算不足未验活，按评分保留" in reason for reason in saved[9401]["reasons"])
-    finally:
-        worker_gi.sleep_human = orig_sleep
-        worker_gi.upsert_profile = orig_upsert
-
-
-async def test_batch_merge_and_hydration() -> None:
-    hydrated = GroupSearchMatchOut.model_validate(
-        {
-            "id": uuid.uuid4(),
-            "task_id": uuid.uuid4(),
-            "tg_chat_id": 9001,
-            "title": "Legacy Group",
-            "source": "contacts",
-            "discovery_sources": ["contacts", "message_search"],
-            "raw": {
-                "source_counts": {"contacts": 1, "message_search": 2},
-                "evidence": [{"source": "message_search", "query": "forex"}],
-                "verification_tier": "tg_verified",
-                "trust_bonus": 5,
-            },
-        }
-    )
-    assert hydrated.source == "contacts_search"
-    assert hydrated.discovery_sources == ["contacts_search", "global_message_search"]
-    assert hydrated.source_counts == {"contacts_search": 1, "global_message_search": 2}
-    assert hydrated.evidence[0]["source"] == "global_message_search"
-
+async def test_batch_endpoint_dedup_merge() -> None:
     batch_id = uuid.uuid4()
     t1_id = uuid.uuid4()
     t2_id = uuid.uuid4()
-    accepted_profile_id = uuid.uuid4()
+    prof_id = uuid.uuid4()
+
     tasks = [
         SimpleNamespace(
             id=t1_id,
-            account_id=uuid.uuid4(),
-            type=TaskType.search_groups,
             status=TaskStatus.completed,
-            payload={"batch_id": str(batch_id)},
             result={
                 "source_stats": {"contacts_search": 1, "accepted": 0},
-                "pending_candidates": [
-                    {"url": "https://t.me/already_ok", "kind": "username", "value": "already_ok", "source": "external_web"},
-                    {"url": "https://t.me/still_pending", "kind": "username", "value": "still_pending", "source": "external_web"},
-                ],
-                "ai_notes": ["note A"],
+                "pending_candidates": [{"kind": "username", "value": "forex_merged", "url": "https://t.me/forex_merged"}],
+                "ai_notes": ["note-a"],
             },
         ),
         SimpleNamespace(
             id=t2_id,
-            account_id=uuid.uuid4(),
-            type=TaskType.search_groups,
             status=TaskStatus.completed,
-            payload={"batch_id": str(batch_id)},
-            result={"source_stats": {"global_message_search": 2, "accepted": 1}, "pending_candidates": [], "ai_notes": []},
+            result={
+                "source_stats": {"linked_chat": 1, "accepted": 1},
+                "pending_candidates": [{"kind": "username", "value": "still_pending", "url": "https://t.me/still_pending"}],
+                "ai_notes": ["note-a", "note-b"],
+            },
         ),
     ]
-    rows = [
+
+    now = datetime.now(tz=timezone.utc)
+    # 故意把低优先级的 needs_review 排在前面、高优先级的 accepted 排在后面，验证合并逻辑完整提升状态/分数/人数
+    match_rows = [
         SimpleNamespace(
             id=uuid.uuid4(),
             task_id=t1_id,
             profile_id=None,
-            tg_chat_id=9001,
-            title="Forex Thailand Group",
-            username="already_ok",
-            member_count=600,
-            source="contacts",
+            tg_chat_id=5001,
+            title="Forex Merged Group",
+            username="forex_merged",
+            member_count=200,
+            source="contacts_search",
             query="forex",
-            relevance_score=55,
-            breakdown={"name": 30, "region": 20, "language": 5},
+            relevance_score=45,
+            breakdown={},
             matched_keywords=["forex"],
-            discovery_sources=["contacts"],
+            discovery_sources=["contacts_search"],
+            source_counts={"contacts_search": 1},
+            evidence=[{"source": "contacts_search", "query": "forex"}],
+            verification_tier="tg_verified",
+            trust_bonus=0,
             language="en",
             country="TH",
             topic="forex",
             status="needs_review",
-            reasons=["名称命中主题词"],
-            raw={"source_counts": {"contacts": 1}, "verification_tier": "tg_verified", "trust_bonus": 0},
-            created_at=None,
+            reasons=["未完成活跃度校验"],
+            raw={"source_counts": {"contacts_search": 1}, "evidence": [{"source": "contacts_search", "query": "forex"}]},
+            created_at=now,
         ),
         SimpleNamespace(
             id=uuid.uuid4(),
             task_id=t2_id,
-            profile_id=accepted_profile_id,
-            tg_chat_id=9001,
-            title="Forex Thailand Group",
-            username="already_ok",
-            member_count=600,
-            source="message_search",
-            query="forex",
-            relevance_score=52,
-            breakdown={"name": 30, "region": 20, "language": 2},
-            matched_keywords=["thailand"],
-            discovery_sources=["message_search", "linked_chat"],
+            profile_id=prof_id,
+            tg_chat_id=5001,
+            title="Forex Merged Group",
+            username="forex_merged",
+            member_count=260,
+            source="linked_chat",
+            query="gold",
+            relevance_score=78,
+            breakdown={},
+            matched_keywords=["gold"],
+            discovery_sources=["linked_chat"],
+            source_counts={"linked_chat": 1},
+            evidence=[{"source": "linked_chat", "query": "gold"}],
+            verification_tier="tg_verified",
+            trust_bonus=0,
             language="en",
             country="TH",
             topic="forex",
             status="accepted",
-            reasons=["群内消息命中关键词"],
-            raw={
-                "activity": {"messages_7d": 12},
-                "source_counts": {"message_search": 2, "linked_chat": 1},
-                "evidence": [{"source": "linked_chat", "seed_chat_id": 12}],
-                "verification_tier": "tg_verified",
-                "trust_bonus": 5,
-            },
-            created_at=None,
+            reasons=["近90天活跃（抽样5条中4条）"],
+            raw={"source_counts": {"linked_chat": 1}, "evidence": [{"source": "linked_chat", "query": "gold"}]},
+            created_at=now,
         ),
     ]
 
-    class _BatchSession(_FakeSession):
-        async def scalars(self, stmt: Any) -> _FakeScalars:
-            text = str(stmt)
-            if "FROM tasks" in text:
-                return _FakeScalars(tasks)
-            if "FROM group_search_matches" in text:
-                status_priority = {"accepted": 2, "needs_review": 1, "rejected": 0}
-                ordered_rows = sorted(
-                    rows,
-                    key=lambda row: (
-                        status_priority.get(row.status, 0),
-                        row.relevance_score,
-                        row.member_count or 0,
-                    ),
-                    reverse=True,
-                )
-                return _FakeScalars(ordered_rows)
-            return _FakeScalars([])
+    class _StreamResult:
+        def __init__(self, items: list[Any]) -> None:
+            self._items = items
 
-    admin = SimpleNamespace(id=uuid.uuid4(), role="admin", is_superuser=True)
-    batch_out = await get_precise_batch(batch_id, status_filter=None, limit=300, session=_BatchSession(), user=admin)
-    assert len(batch_out.matches) == 1
-    m = batch_out.matches[0]
-    assert m.status == "accepted"
-    assert m.profile_id == accepted_profile_id
-    assert m.raw["activity"] == {"messages_7d": 12}
-    assert m.discovery_sources == ["global_message_search", "linked_chat", "contacts_search"]
-    assert m.trust_bonus == 8 and m.breakdown.get("trust") == 8
-    assert m.relevance_score == 55, m
-    assert len(batch_out.unverified_candidates) == 1
-    assert batch_out.unverified_candidates[0]["value"] == "still_pending"
-    assert batch_out.source_stats["verified_total"] == 1
-    assert batch_out.source_stats["unverified_pending"] == 1
+        def __aiter__(self):
+            self._idx = 0
+            return self
 
-
-async def test_batch_merge_streams_past_duplicate_rows() -> None:
-    batch_id = uuid.uuid4()
-    task_id = uuid.uuid4()
-    task = SimpleNamespace(
-        id=task_id,
-        account_id=uuid.uuid4(),
-        type=TaskType.search_groups,
-        status=TaskStatus.completed,
-        payload={"batch_id": str(batch_id)},
-        result={"source_stats": {}, "pending_candidates": [], "ai_notes": []},
-    )
-
-    def _match(tg_chat_id: int, status: str, score: int) -> SimpleNamespace:
-        return SimpleNamespace(
-            id=uuid.uuid4(),
-            task_id=task_id,
-            profile_id=None,
-            tg_chat_id=tg_chat_id,
-            title=f"Group {tg_chat_id}",
-            username=f"group{tg_chat_id}",
-            member_count=100,
-            source="contacts",
-            query="forex",
-            relevance_score=score,
-            breakdown={},
-            matched_keywords=[],
-            discovery_sources=["contacts"],
-            language="en",
-            country="TH",
-            topic="forex",
-            status=status,
-            reasons=[],
-            raw={"source_counts": {"contacts": 1}},
-            created_at=None,
-        )
-
-    duplicate_rows = [_match(9100, "accepted", 40) for _ in range(500)]
-    tail_row = _match(9101, "needs_review", 99)
-    extra_rows = [_match(9200 + index, "accepted", 1) for index in range(501)]
-    stream_rows = [*duplicate_rows, tail_row, *extra_rows]
-
-    class _StreamBatchSession(_FakeSession):
-        def __init__(self) -> None:
-            super().__init__()
-            self.match_calls = 0
-            self.match_statement = ""
-            self.match_yield_per = None
-            self.match_limit = None
-            self.query_status = None
-            self.candidate_ids: set[int] = set()
-            self.stream_result: Optional[_FakeScalars] = None
-
-        async def scalars(self, stmt: Any) -> _FakeScalars:
-            text = str(stmt)
-            if "FROM tasks" in text:
-                return _FakeScalars([task])
-            if "FROM group_search_matches" in text:
-                self.match_calls += 1
-                self.match_statement = text
-                self.match_yield_per = stmt.get_execution_options().get("yield_per")
-                params = stmt.compile().params
-                status_values = [
-                    value
-                    for value in params.values()
-                    if isinstance(value, str) and value in {"accepted", "needs_review", "rejected"}
-                ]
-                status_priority = {"accepted": 2, "needs_review": 1, "rejected": 0}
-                self.query_status = (
-                    status_values[0]
-                    if len(status_values) > 1 and status_values[0] == status_values[1]
-                    else None
-                )
-                numeric_params = [
-                    value
-                    for key, value in params.items()
-                    if key.startswith("param_") and isinstance(value, int)
-                ]
-                self.match_limit = max(numeric_params)
-                query_rows = [
-                    row for row in stream_rows
-                    if self.query_status is None or row.status == self.query_status
-                ]
-                winners: dict[int, SimpleNamespace] = {}
-                for row in query_rows:
-                    current = winners.get(row.tg_chat_id)
-                    row_key = (status_priority.get(row.status, 0), row.relevance_score, row.member_count or 0)
-                    current_key = (
-                        status_priority.get(current.status, 0),
-                        current.relevance_score,
-                        current.member_count or 0,
-                    ) if current else None
-                    if current is None or row_key > current_key:
-                        winners[row.tg_chat_id] = row
-                self.candidate_ids = {
-                    row.tg_chat_id
-                    for row in sorted(
-                        winners.values(),
-                        key=lambda row: (row.relevance_score, row.member_count or 0),
-                        reverse=True,
-                    )[: self.match_limit]
-                }
-                ordered_rows = [row for row in query_rows if row.tg_chat_id in self.candidate_ids]
-                ordered_rows.sort(
-                    key=lambda row: (
-                        status_priority.get(row.status, 0),
-                        row.relevance_score,
-                        row.member_count or 0,
-                    ),
-                    reverse=True,
-                )
-                self.stream_result = _FakeScalars(ordered_rows)
-                return self.stream_result
-            return _FakeScalars([])
-
-    admin = SimpleNamespace(id=uuid.uuid4(), role="admin", is_superuser=True)
-    session = _StreamBatchSession()
-    batch_out = await get_precise_batch(batch_id, status_filter=None, limit=2, session=session, user=admin)
-    matches = {match.tg_chat_id: match for match in batch_out.matches}
-
-    assert session.match_calls == 1
-    assert session.stream_calls == 1
-    assert session.match_yield_per == 500
-    assert session.stream_result is not None and session.stream_result.closed
-    assert len(session.candidate_ids) == 500
-    assert 9700 not in session.candidate_ids
-    assert "CASE" in session.match_statement
-    assert "PARTITION BY" in session.match_statement
-    assert "match_rank" in session.match_statement
-    assert "LIMIT" in session.match_statement
-    assert "OFFSET" not in session.match_statement
-    assert set(matches) == {9100, 9101}
-    assert matches[9100].status == "accepted"
-    assert matches[9101].status == "needs_review"
-
-    filtered_session = _StreamBatchSession()
-    filtered_out = await get_precise_batch(
-        batch_id,
-        status_filter="accepted",
-        limit=2,
-        session=filtered_session,
-        user=admin,
-    )
-    assert filtered_session.match_statement.count("group_search_matches.status =") >= 2
-    assert filtered_out.matches
-    assert all(match.status == "accepted" for match in filtered_out.matches)
-
-    class _FailingScalars(_FakeScalars):
         async def __anext__(self):
-            raise RuntimeError("stream failed")
+            if self._idx >= len(self._items):
+                raise StopAsyncIteration
+            item = self._items[self._idx]
+            self._idx += 1
+            return item
 
-    class _ErrorBatchSession(_StreamBatchSession):
-        async def stream_scalars(self, stmt: Any) -> _FakeScalars:
-            self.stream_calls += 1
-            self.match_statement = str(stmt)
-            self.stream_result = _FailingScalars([])
-            return self.stream_result
+        async def close(self) -> None:
+            return None
 
-    error_session = _ErrorBatchSession()
-    try:
-        await get_precise_batch(batch_id, status_filter=None, limit=2, session=error_session, user=admin)
-    except RuntimeError as exc:
-        assert str(exc) == "stream failed"
-    else:
-        raise AssertionError("stream failure was swallowed")
-    assert error_session.stream_result is not None and error_session.stream_result.closed
+    class _BatchSession:
+        async def scalars(self, stmt: Any) -> list[Any]:
+            return tasks
 
-    bad_row = _match(9300, "accepted", 10)
-    bad_row.raw = {"source_counts": {"contacts": "invalid"}}
+        async def stream_scalars(self, stmt: Any) -> _StreamResult:
+            return _StreamResult(match_rows)
 
-    class _HydrationErrorSession(_StreamBatchSession):
-        async def stream_scalars(self, stmt: Any) -> _FakeScalars:
-            self.stream_calls += 1
-            self.match_statement = str(stmt)
-            self.stream_result = _FakeScalars([bad_row])
-            return self.stream_result
+    admin_user = SimpleNamespace(id=uuid.uuid4(), role=UserRole.admin)
+    out = await group_intel_router.get_precise_batch(
+        batch_id=batch_id,
+        status_filter=None,
+        limit=300,
+        session=_BatchSession(),
+        user=admin_user,
+    )
 
-    hydration_session = _HydrationErrorSession()
-    try:
-        await get_precise_batch(batch_id, status_filter=None, limit=2, session=hydration_session, user=admin)
-    except ValueError:
-        pass
-    else:
-        raise AssertionError("invalid row did not fail hydration")
-    assert hydration_session.stream_result is not None and hydration_session.stream_result.closed
-
-
-async def test_funnel_rpc_reserve_and_new_group_priority() -> None:
-    """发现阶段必须给频道拆讨论群 + 验活留出 RPC，且新群优先验活、短词不被候选数门槛拦掉。"""
-    orig_sleep = worker_gi.sleep_human
-    orig_upsert = worker_gi.upsert_profile
-    worker_gi.sleep_human = _noop_sleep
-    try:
-        async def _fake_upsert(_session: Any, *, tg_chat_id: int, **_kwargs: Any):
-            return SimpleNamespace(id=uuid.uuid5(uuid.NAMESPACE_DNS, f"funnel-{tg_chat_id}"))
-
-        worker_gi.upsert_profile = _fake_upsert
-
-        class _KnownSession(_FakeSession):
-            async def scalars(self, stmt: Any) -> _FakeScalars:
-                text = str(stmt)
-                if "group_profiles.tg_chat_id" in text and "DISTINCT" in text.upper():
-                    return _FakeScalars([9501])
-                return _FakeScalars([])
-
-        class _FunnelClient:
-            def __init__(self) -> None:
-                self.search_queries: list[str] = []
-                self.activity_order: list[int] = []
-                self.linked_checked: list[int] = []
-
-            async def __call__(self, req: Any) -> Any:
-                if isinstance(req, functions.contacts.SearchRequest):
-                    self.search_queries.append(req.q)
-                    if len(self.search_queries) == 1:
-                        return SimpleNamespace(
-                            chats=[
-                                Channel(id=9501, title="Forex Trading Group", username="known_9501", participants_count=8000),
-                                Channel(id=9502, title="Forex Chat", username="new_9502", participants_count=80),
-                                Channel(
-                                    id=9503,
-                                    title="Forex Signals CH",
-                                    username="ch_9503",
-                                    megagroup=False,
-                                    broadcast=True,
-                                    participants_count=5000,
-                                ),
-                            ]
-                        )
-                    return SimpleNamespace(chats=[])
-                if isinstance(req, functions.channels.GetFullChannelRequest):
-                    cid = int(getattr(req.channel, "id", 0))
-                    if cid == 9503:
-                        self.linked_checked.append(cid)
-                        linked = Channel(id=9504, title="Forex Signals Discuss", username="linked_9504", participants_count=400)
-                        return SimpleNamespace(
-                            full_chat=SimpleNamespace(about="Forex signals", participants_count=5000, linked_chat_id=9504),
-                            chats=[linked],
-                        )
-                    return SimpleNamespace(
-                        full_chat=SimpleNamespace(about="Forex group", participants_count=100, linked_chat_id=None),
-                        chats=[],
-                    )
-                return SimpleNamespace(chats=[], messages=[])
-
-            async def iter_messages(self, chat: Any, limit: int = 20):
-                self.activity_order.append(int(getattr(chat, "id", 0)))
-                when = datetime.now(tz=timezone.utc)
-                yield SimpleNamespace(date=when, message="forex discussion", sender_id=1)
-
-        client = _FunnelClient()
-        account, task = _make_account_and_task(
-            {
-                "mode": "precise",
-                "keywords": ["Forex", "Gold", "Trading", "XAUUSD"],
-                "country": "TH",
-                "languages": ["th", "en"],
-                "limit": 2,
-                "max_queries": 50,
-                "contacts_query_limit": 50,
-                "rpc_budget": 45,
-                "expand_short_queries": True,
-                "short_query_limit": 2,
-                "search_messages": False,
-                "scan_joined_groups": False,
-                "expand_recommendations": False,
-                "expand_channel_messages": False,
-                "include_linked_groups": True,
-                "max_linked_chats": 5,
-                "enrich_tme": False,
-                "verify_activity": True,
-                "activity_check_limit": 1,
-                "simple_screen": True,
-            }
-        )
-        res = await _Harness(client)._search_groups_precise(_KnownSession(), task, account, task.payload)
-
-        assert res["metrics"]["short_queries"] >= 1, "即使候选数已达 per_query，也应执行短词召回"
-        assert 9503 in client.linked_checked, "发现阶段打满配额后仍应保留 RPC 给频道拆 linked_chat"
-        assert res["metrics"]["linked_found"] == 1, res["metrics"]
-        assert client.activity_order == [9502], f"新群 9502 应排在已知大群 9501 前面验活：{client.activity_order}"
-        assert res["source_stats"]["rpc_used"] <= 45, res["source_stats"]
-    finally:
-        worker_gi.sleep_human = orig_sleep
-        worker_gi.upsert_profile = orig_upsert
-
-
-async def test_fallback_threshold_without_region_or_language() -> None:
-    """未传地区和语言时少了 30 分上限，预算兜底门槛应自动降到 45，避免无简介合格新群全卡在待确认。"""
-    orig_sleep = worker_gi.sleep_human
-    orig_upsert = worker_gi.upsert_profile
-    worker_gi.sleep_human = _noop_sleep
-    try:
-        async def _fake_upsert(_session: Any, *, tg_chat_id: int, **_kwargs: Any):
-            return SimpleNamespace(id=uuid.uuid5(uuid.NAMESPACE_DNS, f"noregion-{tg_chat_id}"))
-
-        worker_gi.upsert_profile = _fake_upsert
-
-        class _NoRegionBudgetClient:
-            async def __call__(self, req: Any) -> Any:
-                if isinstance(req, functions.contacts.SearchRequest):
-                    return SimpleNamespace(
-                        chats=[
-                            # 无 about、无地区/语言配置：name(30) + intent(15) = 45
-                            Channel(id=9601, title="Forex Trading Group", username="fx_noregion_9601", participants_count=120)
-                        ]
-                    )
-                return SimpleNamespace(chats=[], messages=[])
-
-            async def iter_messages(self, _chat: Any, limit: int = 20):
-                when = datetime.now(tz=timezone.utc)
-                yield SimpleNamespace(date=when, message="hello forex", sender_id=1)
-
-        account, task = _make_account_and_task(
-            {
-                "mode": "precise",
-                "keywords": ["Forex"] + [f"fx_kw_{i}" for i in range(19)],
-                "country": None,
-                "languages": [],
-                "max_queries": 20,
-                "contacts_query_limit": 1,
-                "rpc_budget": 20,
-                "search_messages": True,
-                "message_search_queries": 20,
-                "message_search_pages": 5,
-                "expand_short_queries": False,
-                "scan_joined_groups": False,
-                "expand_recommendations": False,
-                "expand_channel_messages": False,
-                "include_linked_groups": False,
-                "enrich_tme": False,
-                "verify_activity": True,
-                "activity_check_limit": 5,
-                "simple_screen": True,
-            }
-        )
-        res = await _Harness(_NoRegionBudgetClient())._search_groups_precise(_FakeSession(), task, account, task.payload)
-        assert res["accepted"] == 1, res
-        assert res["source_stats"]["score_fallback"] == 1, res["source_stats"]
-    finally:
-        worker_gi.sleep_human = orig_sleep
-        worker_gi.upsert_profile = orig_upsert
+    assert out.total_tasks == 2 and out.completed_tasks == 2
+    assert len(out.matches) == 1
+    merged = out.matches[0]
+    assert merged.tg_chat_id == 5001
+    assert merged.status == "accepted"
+    assert merged.profile_id == prof_id
+    # 严禁再用 compute_source_trust 篡改 relevance_score
+    assert merged.relevance_score == 78
+    assert merged.member_count == 260
+    assert set(merged.discovery_sources) == {"contacts_search", "linked_chat"}
+    assert set(merged.matched_keywords) == {"forex", "gold"}
+    assert merged.source_counts == {"contacts_search": 1, "linked_chat": 1}
+    assert len(merged.evidence) == 2
+    # 已验证的 forex_merged 应从 unverified_candidates 剔除，只留 still_pending
+    assert [c["value"] for c in out.unverified_candidates] == ["still_pending"]
+    assert out.ai_notes == ["note-a", "note-b"]
 
 
 async def _run_all() -> None:
-    await test_helpers_and_ai_fallback()
-    await test_expand_from_messages_tme_and_flood()
-    await test_shard_ai_symmetry_and_search_global_message_hits()
-    await test_flood_wait_and_fatal_auth_handling()
-    await test_flood_continue_short_wait()
-    await test_step5_savepoint_isolation()
-    await test_external_web_adapters()
-    await test_external_web_and_unverified_pending()
-    await test_channel_posts_seed_and_stars_fallback()
-    await test_common_chat_graph_and_rpc_budget()
-    await test_simple_screen_activity_and_speakable()
-    await test_simple_screen_flood_score_fallback()
-    await test_simple_screen_budget_score_fallback()
-    await test_funnel_rpc_reserve_and_new_group_priority()
-    await test_fallback_threshold_without_region_or_language()
-    await test_batch_merge_and_hydration()
-    await test_batch_merge_streams_past_duplicate_rows()
-    print("group_precise_pipeline_check: ok")
+    async def _no_sleep(*_args: Any, **_kwargs: Any) -> None:
+        return None
 
-
-def main() -> None:
-    asyncio.run(_run_all())
+    orig_sleep = pipeline_mod.sleep_human
+    pipeline_mod.sleep_human = _no_sleep
+    try:
+        test_build_hashtags_and_schema()
+        test_screen_discussion_group_rules()
+        await test_tme_helpers_directly()
+        await test_free_channels_stories_snowball_order_and_tme_http()
+        await test_floodwait_short_continue_and_long_converge()
+        await test_rpc_budget_reservation_and_savepoint_isolation()
+        await test_batch_endpoint_dedup_merge()
+    finally:
+        pipeline_mod.sleep_human = orig_sleep
 
 
 if __name__ == "__main__":
-    main()
+    asyncio.run(_run_all())
+    print("group_precise_pipeline_check: ok")

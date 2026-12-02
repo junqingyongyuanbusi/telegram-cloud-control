@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from dataclasses import dataclass
 from typing import Iterable, Sequence
 
@@ -656,3 +657,54 @@ def expand_queries(
                 add(query, keyword=keyword, template=template, region=region, lang=lang)
 
     return queries
+
+
+_HASHTAG_SPLIT_RE = re.compile(r"[\s/|,;:+()\[\]{}!?~`\"'@#.$%^&*=\\-]+")
+
+
+def _clean_hashtag_token(token: str) -> str:
+    """保留字母、组合音标（泰文等）、数字与下划线，去掉首尾下划线。"""
+
+    chars = [
+        ch
+        for ch in unicodedata.normalize("NFC", token)
+        if ch == "_" or unicodedata.category(ch)[0] in ("L", "M", "N")
+    ]
+    return "".join(chars).strip("_")
+
+
+def build_hashtags(keywords: Iterable[str], *, limit: int = 8) -> list[str]:
+    """从关键词派生干净的 Telegram hashtag（无前导 #、无空格、保留 Unicode 词字符、长度 2..32）。"""
+
+    cap = max(0, int(limit or 0))
+    if cap == 0:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+
+    def push(raw: str) -> bool:
+        tag = _clean_hashtag_token(raw)
+        if not (2 <= len(tag) <= 32):
+            return False
+        key = tag.casefold()
+        if key in seen:
+            return False
+        seen.add(key)
+        out.append(tag)
+        return len(out) >= cap
+
+    for item in keywords:
+        cleaned = clean_keyword(item).lstrip("#")
+        if not cleaned:
+            continue
+        tokens = [_clean_hashtag_token(part) for part in _HASHTAG_SPLIT_RE.split(cleaned)]
+        tokens = [tok for tok in tokens if tok]
+        if not tokens:
+            continue
+        if len(tokens) > 1 and all(tok.isascii() and tok.replace("_", "").isalnum() for tok in tokens):
+            if push("".join(tokens)):
+                return out
+        for tok in tokens:
+            if push(tok):
+                return out
+    return out
