@@ -1,6 +1,7 @@
 """粘贴「Code / Telegram Message」块的解析与入库。
 
-粘贴格式是编码一行、消息一行交替出现，`Code` / `Telegram Message` 是分组表头，跳过。
+编码占一行，下面的行都是这条消息，可以换行，遇到下一个编码行才结束；
+`Code` / `Telegram Message` 是分组表头，跳过。
 素材名就是编码本身，可以重复；`seq` 是全库文字素材的连续编号，跨名称递增不重置。
 同一名称下内容相同的消息只入库一次，所以重复粘贴同一段不会产生重复素材。
 """
@@ -37,9 +38,25 @@ class ImportOutcome:
 
 
 def parse_message_pairs(content: str) -> list[MessagePair]:
-    """把粘贴块解析成 (编码, 消息) 列表；格式不对时抛 ValueError，消息带行号。"""
+    """把粘贴块解析成 (编码, 消息) 列表；格式不对时抛 ValueError，消息带行号。
+
+    编码后面紧接着的一行一定是消息，即使它看起来像编码（兼容单行消息）；
+    消息再往后，只有能当编码的行才开始下一条，其余行都算消息的续行。
+    """
     pairs: list[MessagePair] = []
     pending: tuple[int, str] | None = None
+    lines: list[str] = []
+
+    def flush() -> None:
+        nonlocal pending
+        if pending is None:
+            return
+        if not lines:
+            raise ValueError(f"第 {pending[0]} 行的编码 {pending[1]} 后面没有消息内容")
+        pairs.append(MessagePair(code=pending[1], text="\n".join(lines)))
+        pending = None
+        lines.clear()
+
     for number, raw in enumerate(content.splitlines(), start=1):
         line = raw.strip()
         if not line:
@@ -51,10 +68,12 @@ def parse_message_pairs(content: str) -> list[MessagePair]:
                 raise ValueError(f"第 {number} 行应是素材编码（字母、数字、下划线或短横线），实际是「{line[:40]}」")
             pending = (number, line)
             continue
-        pairs.append(MessagePair(code=pending[1], text=line))
-        pending = None
-    if pending is not None:
-        raise ValueError(f"第 {pending[0]} 行的编码 {pending[1]} 后面没有消息内容")
+        if lines and _CODE_RE.match(line):
+            flush()
+            pending = (number, line)
+            continue
+        lines.append(line)
+    flush()
     if not pairs:
         raise ValueError("没有解析到素材：请按「编码一行、消息一行」的格式粘贴")
     return pairs
