@@ -1428,6 +1428,14 @@ export interface PreciseBatchOut {
   ai_notes: string[];
 }
 
+export interface SaveSearchMatchOut {
+  ok: boolean;
+  match_id: UUID;
+  profile_id: UUID;
+  status: 'accepted' | 'needs_review' | 'rejected';
+  profile: GroupProfileOut;
+}
+
 export interface DiscoveryLeadOut {
   id: UUID;
   account_id?: UUID | null;

@@ -22,7 +22,7 @@ from typing import Any, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.responses import StreamingResponse
-from sqlalchemy import case, func, or_, select
+from sqlalchemy import case, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_user, get_session, visible_account_ids
@@ -30,6 +30,7 @@ from app.api.routers.campaigns import _submit_campaign
 from app.api.routers import build_order_by, enum_value, publish_task_safely
 from app.api.routers.accounts_bulk import scope_clause
 from app.services.account_label import account_label
+from app.services.group_intel import upsert_profile
 from app.services.group_sources import normalize_search_source, normalize_source_list
 from app.services.local_group_search import SEARCH_TEXT, search_local_profiles
 from app.api.routers.accounts_bulk import _empty, _item, _resolve_accounts, _response
@@ -85,6 +86,7 @@ from app.schemas.group_intel import (
     GroupSearchMatchOut,
     PreciseBatchOut,
     PreciseSearchRequest,
+    SaveSearchMatchResponse,
 )
 
 logger = logging.getLogger(__name__)
@@ -119,6 +121,42 @@ def _event_out(event: GroupEvent, titles: dict[int, str]) -> GroupEventOut:
 
 # ---------------- 采集 ----------------
 
+_SEARCH_RUNNABLE_STATUSES = (
+    AccountStatus.healthy,
+    AccountStatus.limited,
+    AccountStatus.frozen,
+)
+
+
+async def _filter_search_accounts(
+    session: AsyncSession, accounts: List[TgAccount]
+) -> List[TgAccount]:
+    """只派发给已登录、非失效/未验证/停用且持有有效 Worker 租约的号，避免分片被死号卡住。"""
+    if not accounts:
+        return []
+    now = _now()
+    leased_ids = set(
+        await session.scalars(
+            select(Lease.account_id).where(
+                Lease.account_id.in_([a.id for a in accounts]),
+                Lease.lease_until > now,
+            )
+        )
+    )
+    runnable: List[TgAccount] = []
+    for account in accounts:
+        if not account.session_enc:
+            continue
+        raw_status = getattr(account.status, "value", account.status)
+        try:
+            st = AccountStatus(raw_status)
+        except ValueError:
+            continue
+        if st in _SEARCH_RUNNABLE_STATUSES and account.id in leased_ids:
+            runnable.append(account)
+    return runnable
+
+
 @router.post("/search/precise", response_model=BulkResultResponse, summary="精准检索讨论组（免费高召回 + 活跃/可发言校验）")
 async def precise_search_groups(
     payload: PreciseSearchRequest,
@@ -144,6 +182,112 @@ async def precise_search_groups(
         },
         priority=65,
         usable_only=False,
+        account_filter=lambda rows: _filter_search_accounts(session, rows),
+        account_filter_empty_detail=(
+            "当前没有「已登录且持有 Worker 租约」的可检索账号，请先在账号管理确认号已上线并检查 Worker 运行状态"
+        ),
+    )
+
+
+@router.post(
+    "/search/matches/{match_id}/save",
+    response_model=SaveSearchMatchResponse,
+    summary="将找群待确认结果一键入库为群档案",
+)
+async def save_search_match(
+    match_id: uuid.UUID,
+    session: AsyncSession = Depends(get_session),
+    user: User = Depends(get_current_user),
+) -> SaveSearchMatchResponse:
+    match = await session.get(GroupSearchMatch, match_id)
+    if match is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="检索匹配记录不存在")
+    ids = await visible_account_ids(session, user)
+    if ids is not None and (match.account_id is None or match.account_id not in set(ids)):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="该匹配记录不属于分配给你的账号")
+
+    raw = match.raw if isinstance(match.raw, dict) else {}
+    type_reason = str(raw.get("type_reason") or "").strip()
+    if type_reason and type_reason != "ok":
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="该实体不是可入库的讨论组")
+    invite_link = str(raw.get("invite_link") or "").strip() or None
+    if not (match.username or invite_link):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="缺少公开用户名或邀请链接，无法入库")
+
+    profile = await upsert_profile(
+        session,
+        account_id=match.account_id,
+        tg_chat_id=match.tg_chat_id,
+        title=match.title or "",
+        username=match.username,
+        kind="megagroup",
+        member_count=match.member_count,
+        about=str(raw.get("about") or ""),
+        invite_link=invite_link,
+        is_public=bool(raw.get("is_public", bool(match.username))),
+        source="precise_search",
+        touch_collected_at=False,
+        raw={
+            "precise": True,
+            "manual_confirmed": True,
+            "sources": list(match.discovery_sources or []),
+            "source_counts": dict(raw.get("source_counts") or {}),
+            "query": match.query or "",
+            **({"activity": raw["activity"]} if isinstance(raw.get("activity"), dict) else {}),
+        },
+        language=match.language,
+        country=match.country,
+        country_source=str(raw.get("country_source") or "").strip() or ("inferred" if match.country else None),
+        topic=match.topic,
+        relevance_score=match.relevance_score,
+        send_permission=str(raw.get("send_permission") or "").strip() or None,
+        join_request=raw.get("join_request") if isinstance(raw.get("join_request"), bool) else None,
+        linked_channel_id=raw.get("linked_channel_id"),
+        verification_status=str(raw.get("verification_status") or "").strip() or None,
+        last_verified_at=_now(),
+        discovery_sources=list(match.discovery_sources or []),
+        matched_keywords=list(match.matched_keywords or []),
+    )
+
+    reasons = [r for r in (match.reasons or []) if r != "未完成活跃度校验"]
+    if "人工确认入库" not in reasons:
+        reasons.append("人工确认入库")
+    match.profile_id = profile.id
+    match.status = "accepted"
+    match.reasons = reasons
+
+    task = await session.get(Task, match.task_id) if match.task_id else None
+    batch_id = task.payload.get("batch_id") if task and isinstance(task.payload, dict) else None
+    if batch_id:
+        sibling_task_ids = select(Task.id).where(
+            Task.type == TaskType.search_groups,
+            Task.payload["batch_id"].astext == str(batch_id),
+        )
+        await session.execute(
+            update(GroupSearchMatch)
+            .where(
+                GroupSearchMatch.task_id.in_(sibling_task_ids),
+                GroupSearchMatch.tg_chat_id == match.tg_chat_id,
+                GroupSearchMatch.id != match.id,
+            )
+            .values(profile_id=profile.id, status="accepted", reasons=reasons)
+        )
+
+    await write_audit(
+        session,
+        action="group_intel.save_search_match",
+        user_id=user.id,
+        target_type="group_profile",
+        target_id=str(profile.id),
+        detail={"match_id": str(match.id), "tg_chat_id": match.tg_chat_id},
+    )
+    await session.commit()
+    return SaveSearchMatchResponse(
+        ok=True,
+        match_id=match.id,
+        profile_id=profile.id,
+        status=match.status,
+        profile=GroupProfileOut.model_validate(profile),
     )
 
 
@@ -253,6 +397,7 @@ async def get_precise_batch(
     ranked_matches = (
         select(
             GroupSearchMatch.tg_chat_id.label("tg_chat_id"),
+            status_priority.label("status_priority"),
             GroupSearchMatch.relevance_score.label("relevance_score"),
             GroupSearchMatch.member_count.label("member_count"),
             GroupSearchMatch.id.label("match_id"),
@@ -265,6 +410,7 @@ async def get_precise_batch(
         select(ranked_matches.c.tg_chat_id)
         .where(ranked_matches.c.match_rank == 1)
         .order_by(
+            ranked_matches.c.status_priority.desc(),
             ranked_matches.c.relevance_score.desc(),
             ranked_matches.c.member_count.desc().nullslast(),
             ranked_matches.c.match_id,
@@ -341,7 +487,11 @@ async def get_precise_batch(
                     existing.verification_tier = "tg_verified"
     deduped = sorted(
         by_chat.values(),
-        key=lambda item: (item.relevance_score, item.member_count or 0),
+        key=lambda item: (
+            status_priority_map.get(item.status, 0),
+            item.relevance_score,
+            item.member_count or 0,
+        ),
         reverse=True,
     )[:limit]
 

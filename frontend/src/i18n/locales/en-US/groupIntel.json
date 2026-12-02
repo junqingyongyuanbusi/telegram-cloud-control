@@ -126,6 +126,10 @@
       "needs_review": "Unconfirmed",
       "rejected": "Not qualified"
     },
+    "actions": {
+      "saveToProfile": "Save",
+      "savedToProfile": "Saved \"{{title}}\" to Group Profiles"
+    },
     "pendingColumns": {
       "url": "Public Candidate URL",
       "source": "Source",

@@ -29,6 +29,7 @@ import type {
   GroupProfileOut,
   GroupSearchMatchOut,
   PreciseBatchOut,
+  SaveSearchMatchOut,
   DiscoveryLeadOut,
   BulkPmRequest,
   BulkProbeRequest,
@@ -384,6 +385,8 @@ export const groupIntelApi = {
     api.get<GroupSearchMatchOut[]>(`/api/group-intel/search/tasks/${taskId}/matches`, status ? { status } : undefined),
   preciseBatch: (batchId: string, status?: string) =>
     api.get<PreciseBatchOut>(`/api/group-intel/search/batches/${batchId}`, status ? { status } : undefined),
+  saveSearchMatch: (matchId: string) =>
+    api.post<SaveSearchMatchOut>(`/api/group-intel/search/matches/${matchId}/save`),
   preciseKeywords: (taskId: string) =>
     api.get<{ query: string; source: string; raw_count: number; found_count: number; status: string }[]>(
       `/api/group-intel/search/tasks/${taskId}/keywords`,

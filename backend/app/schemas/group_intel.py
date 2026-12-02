@@ -368,3 +368,13 @@ class PreciseBatchOut(BaseModel):
     unverified_candidates: List[Dict[str, Any]] = Field(default_factory=list)
     source_stats: Dict[str, int] = Field(default_factory=dict)
     ai_notes: List[str] = Field(default_factory=list)
+
+
+class SaveSearchMatchResponse(BaseModel):
+    """将找群待确认结果一键入库后的回执。"""
+
+    ok: bool = True
+    match_id: uuid.UUID
+    profile_id: uuid.UUID
+    status: str = "accepted"
+    profile: GroupProfileOut

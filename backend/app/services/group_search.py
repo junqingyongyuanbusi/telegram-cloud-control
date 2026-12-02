@@ -19,6 +19,8 @@ from app.services.group_precision import (
     INTENT_TERMS,
     _REGION_STOP_TERMS,
     canonical_topics,
+    detect_country,
+    detect_language,
     normalize_text,
 )
 
@@ -290,6 +292,36 @@ SHORT_QUERIES: dict[str, tuple[str, ...]] = {
     ),
     "SG": ("forex singapore", "trading singapore", "gold singapore", "forex singapore group"),
     "ID": ("forex indonesia", "trading indonesia", "gold indonesia", "komunitas forex", "grup forex"),
+    "VN": ("nhóm forex", "tín hiệu forex", "giao dịch vàng", "chứng khoán", "nhóm crypto", "đầu tư"),
+}
+
+LANG_SHORT_QUERIES: dict[str, tuple[str, ...]] = {
+    "vi": ("nhóm forex", "tín hiệu forex", "giao dịch vàng", "chứng khoán", "nhóm crypto", "đầu tư", "forex việt nam"),
+    "zh": ("外汇 群", "外汇 交流", "黄金 群", "交易 交流", "加密货币 群", "股票 交流"),
+    "th": SHORT_QUERIES["TH"],
+    "id": SHORT_QUERIES["ID"],
+    "ms": ("kumpulan forex", "signal forex", "pelaburan emas", "saham malaysia", "kumpulan crypto"),
+    "ru": ("форекс чат", "форекс группа", "трейдинг чат", "золото сигналы", "крипта чат"),
+    "ar": ("قروب فوركس", "توصيات فوركس", "قروب ذهب", "تداول العملات", "قروب كريبتو"),
+    "es": ("grupo forex", "señales forex", "comunidad trading", "grupo crypto"),
+    "pt": ("grupo forex", "comunidade trading", "grupo cripto"),
+    "ja": ("fx グループ", "トレード グループ", "仮想通貨 グループ"),
+    "ko": ("해외선물 방", "트레이딩 방", "코인 방"),
+}
+
+LANG_INTENT_TEMPLATES: dict[str, tuple[str, ...]] = {
+    "en": ("{core} group", "{core} chat", "{core} community"),
+    "zh": ("{core} 群", "{core} 交流群", "{core} 交流"),
+    "vi": ("nhóm {core}", "cộng đồng {core}", "{core} việt nam"),
+    "th": ("กลุ่ม {core}", "พูดคุย {core}", "ห้องเทรด {core}"),
+    "id": ("grup {core}", "komunitas {core}", "diskusi {core}"),
+    "ms": ("kumpulan {core}", "grup {core}", "komuniti {core}"),
+    "ru": ("группа {core}", "чат {core}", "{core} чат"),
+    "ar": ("قروب {core}", "مجموعة {core}", "نقاش {core}"),
+    "es": ("grupo {core}", "comunidad {core}", "foro {core}"),
+    "pt": ("grupo {core}", "comunidade {core}"),
+    "ja": ("{core} グループ", "{core} コミュニティ"),
+    "ko": ("{core} 그룹", "{core} 커뮤니티"),
 }
 
 # 这些短词只用于扩大召回，不参与「自动停用」判断；也不替换用户原始关键词。
@@ -297,9 +329,11 @@ SHORT_QUERY_TEMPLATE = "short_core"
 
 
 def _build_custom_short_queries(
-    keywords: Sequence[str], region_codes: set[str]
+    keywords: Sequence[str],
+    region_codes: set[str],
+    target_langs: Sequence[str] = (),
 ) -> list[str]:
-    """当用户关键词不在内置金融词典里时，基于用户自身词生成短核心查询，避免跑偏到 forex/gold。"""
+    """当用户关键词不在内置金融词典里时，基于用户自身词和语言生成短核心查询，避免跑偏或混入异语后缀。"""
 
     region_stop = _REGION_STOP_TERMS | {code.casefold() for code in region_codes} | {
         name.casefold()
@@ -312,27 +346,50 @@ def _build_custom_short_queries(
         if name
     }
     stop = region_stop | set(INTENT_TERMS) | {"channel", "telegram", "tg", "交流群"}
+    non_en_targets = [lang for lang in target_langs if lang not in ("", "unknown", "en")]
+    zh_regions = region_codes & {"MY", "SG", "TW", "HK"}
 
     candidates: list[str] = []
     for raw_kw in keywords:
+        norm_kw = normalize_text(raw_kw)
+        kw_lang = detect_language(norm_kw)
         tokens = [
             part
-            for part in normalize_text(raw_kw).split()
+            for part in norm_kw.split()
             if part.casefold() not in stop
         ]
-        core = " ".join(tokens).strip() or normalize_text(raw_kw)
-        if core.casefold() != normalize_text(raw_kw).casefold():
+        core = " ".join(tokens).strip() or norm_kw
+        if core.casefold() != norm_kw.casefold():
             candidates.append(core)
         for code in sorted(region_codes):
             profile = REGION_PROFILES.get(code)
             if profile and profile.get("names"):
-                candidates.append(f"{core} {profile['names'][0]}")
+                rname = profile["names"][0]
+                if rname.casefold() not in core.casefold():
+                    candidates.append(f"{core} {rname}")
             zh_region = REGION_NAMES_ZH.get(code)
-            if zh_region and zh_region not in core:
+            if zh_region and zh_region not in core and (kw_lang == "zh" or "zh" in non_en_targets):
                 candidates.append(f"{zh_region} {core}")
-        candidates.extend([f"{core} group", f"{core} chat", f"{core} 群"])
-        if "TH" in region_codes:
-            candidates.append(f"กลุ่ม {core}")
+
+        suffix_langs: list[str] = []
+        if kw_lang not in ("unknown", "en"):
+            suffix_langs.append(kw_lang)
+        for lang in non_en_targets:
+            if lang not in suffix_langs:
+                suffix_langs.append(lang)
+        if "TH" in region_codes and "th" not in suffix_langs:
+            suffix_langs.append("th")
+        if zh_regions and kw_lang in ("en", "unknown") and "zh" not in suffix_langs:
+            suffix_langs.append("zh")
+        if kw_lang == "en" or (kw_lang == "unknown" and not non_en_targets) or "en" in target_langs:
+            if "en" not in suffix_langs:
+                suffix_langs.append("en")
+
+        for lang in suffix_langs:
+            for tmpl in LANG_INTENT_TEMPLATES.get(lang, ()):
+                rendered = tmpl.format(core=core)
+                if len(rendered) <= MAX_QUERY_LEN:
+                    candidates.append(rendered)
     return candidates
 
 
@@ -340,14 +397,15 @@ def build_short_queries(
     keywords: Iterable[str],
     *,
     regions: Sequence[str] = (),
+    languages: Sequence[str] = (),
     limit: int = 60,
     strict_topic: bool = False,
 ) -> list[SearchQuery]:
-    """生成短核心词查询，按地区追加本地词；去重并避开用户已输入的关键词。
+    """生成短核心词查询，按地区与识别出的语言追加本地词；去重并避开用户已输入的关键词。
 
     - `strict_topic=False`（默认）：兼容传统兜底行为；
-    - `strict_topic=True`：严格按用户关键词所属主题过滤 `SHORT_QUERIES`，避免搜 crypto/开卡 时
-      误发 forex/gold 词条。
+    - `strict_topic=True`：严格按用户关键词所属主题与语言过滤 `SHORT_QUERIES` / `LANG_SHORT_QUERIES`，
+      避免搜 crypto/开卡 时误发 forex/gold，或纯非英语检索被英文词占满预算。
     """
 
     cleaned: list[str] = []
@@ -368,26 +426,61 @@ def build_short_queries(
         return []
 
     region_codes = {_clean(item).upper() for item in regions if _clean(item)}
+    inferred_regions: set[str] = set()
+    if not region_codes:
+        for kw in cleaned:
+            geo = detect_country(kw)
+            if geo.country:
+                inferred_regions.add(geo.country)
+
+    target_langs: list[str] = []
+    for raw_lang in languages:
+        lang = _clean(raw_lang).casefold()
+        if lang and lang not in target_langs:
+            target_langs.append(lang)
+    for kw in cleaned:
+        det = detect_language(kw)
+        if det != "unknown" and det not in target_langs:
+            target_langs.append(det)
+    for code in sorted(inferred_regions):
+        langs_for_region = REGION_PROFILES.get(code, {}).get("languages", ())
+        for lang in langs_for_region:
+            if lang != "en" and lang not in target_langs:
+                target_langs.append(lang)
+                break
+
     region_terms: list[str] = []
-    for code in ("TH", "MY", "SG", "ID"):
+    for code in ("TH", "MY", "SG", "ID", "VN"):
         if code in region_codes:
             region_terms.extend(SHORT_QUERIES[code])
-    if region_terms:
-        ordered = [*region_terms, *SHORT_QUERIES["global"]]
+
+    lang_terms: list[str] = []
+    for lang in target_langs:
+        if lang != "en":
+            lang_terms.extend(LANG_SHORT_QUERIES.get(lang, ()))
+
+    if region_terms or lang_terms:
+        ordered = [*region_terms, *lang_terms, *SHORT_QUERIES["global"]]
     else:
         ordered = list(SHORT_QUERIES["global"])
 
     if strict_topic and cleaned:
         user_topics = set(canonical_topics(cleaned))
+        custom = _build_custom_short_queries(cleaned, region_codes, target_langs)
         if user_topics:
-            filtered = [
-                q
-                for q in ordered
-                if set(canonical_topics([q])) & user_topics
+            native_pool = [*region_terms, *lang_terms]
+            native_filtered = [
+                q for q in native_pool if set(canonical_topics([q])) & user_topics
             ]
-            ordered = [*filtered, *_build_custom_short_queries(cleaned, region_codes)]
+            global_filtered = [
+                q for q in SHORT_QUERIES["global"] if set(canonical_topics([q])) & user_topics
+            ]
+            if native_pool:
+                ordered = [*native_filtered, *custom, *global_filtered]
+            else:
+                ordered = [*global_filtered, *custom]
         else:
-            ordered = _build_custom_short_queries(cleaned, region_codes)
+            ordered = custom
 
     result: list[SearchQuery] = []
     seen_queries: set[str] = set()
@@ -401,13 +494,14 @@ def build_short_queries(
             (item for item in cleaned if _dedupe_key(item) in key or key in _dedupe_key(item)),
             cleaned[0] if cleaned else text,
         )
+        det_lang = detect_language(text)
         result.append(
             SearchQuery(
                 query=text,
                 keyword=keyword,
                 template=SHORT_QUERY_TEMPLATE,
-                region=next((code for code in region_codes if code in ("TH", "MY", "SG", "ID")), None),
-                lang="th" if any("\u0e00" <= char <= "\u0e7f" for char in text) else None,
+                region=next((code for code in region_codes if code in ("TH", "MY", "SG", "ID", "VN")), None),
+                lang=det_lang if det_lang != "unknown" else None,
             )
         )
     return result

@@ -131,6 +131,31 @@ export default function GroupIntel() {
   const [preciseBatch, setPreciseBatch] = useState<PreciseBatchOut | null>(null);
   const [preciseRows, setPreciseRows] = useState<GroupSearchMatchOut[]>([]);
   const [preciseLoading, setPreciseLoading] = useState(false);
+  const [savingMatchId, setSavingMatchId] = useState<string | null>(null);
+
+  const handleSaveMatch = async (row: GroupSearchMatchOut) => {
+    setSavingMatchId(row.id);
+    try {
+      const res = await groupIntelApi.saveSearchMatch(row.id);
+      setPreciseRows((prev) =>
+        prev.map((item) =>
+          item.tg_chat_id === row.tg_chat_id
+            ? { ...item, status: res.status, profile_id: res.profile_id }
+            : item,
+        ),
+      );
+      toast.success(
+        t('groupIntel:preciseModal.actions.savedToProfile', {
+          title: row.title || row.username || String(row.tg_chat_id),
+        }),
+      );
+      void profiles.reload();
+    } catch {
+      /* client 已统一提示 */
+    } finally {
+      setSavingMatchId(null);
+    }
+  };
 
   useEffect(() => {
     if (!preciseBatchId && !preciseTaskId) return;
@@ -643,9 +668,7 @@ export default function GroupIntel() {
                 </Tag>
                 <Tag>
                   {t('groupIntel:preciseModal.stats.filtered', {
-                    count:
-                      (preciseBatch.source_stats.rejected ?? 0) +
-                      (preciseBatch.source_stats.dropped_members ?? 0),
+                    count: preciseBatch.source_stats.rejected ?? 0,
                   })}
                 </Tag>
                 <Tag>
@@ -719,16 +742,27 @@ export default function GroupIntel() {
                         {
                           title: t('groupIntel:preciseModal.verifiedColumns.archived'),
                           dataIndex: 'status',
-                          width: 90,
-                          render: (value: string) =>
+                          width: 132,
+                          render: (value: string, row) =>
                             value === 'accepted' ? (
                               <Tag color="green">
                                 {t('groupIntel:preciseModal.matchStatus.accepted')}
                               </Tag>
                             ) : value === 'needs_review' ? (
-                              <Tag color="gold">
-                                {t('groupIntel:preciseModal.matchStatus.needs_review')}
-                              </Tag>
+                              <Space size={4}>
+                                <Tag color="gold">
+                                  {t('groupIntel:preciseModal.matchStatus.needs_review')}
+                                </Tag>
+                                <Button
+                                  size="small"
+                                  type="link"
+                                  style={{ padding: 0, height: 'auto' }}
+                                  loading={savingMatchId === row.id}
+                                  onClick={() => void handleSaveMatch(row)}
+                                >
+                                  {t('groupIntel:preciseModal.actions.saveToProfile')}
+                                </Button>
+                              </Space>
                             ) : (
                               <Tag>{t('groupIntel:preciseModal.matchStatus.rejected')}</Tag>
                             ),

@@ -355,6 +355,9 @@ async def _submit_campaign(
     planner: Optional[Callable[[List[TgAccount]], Awaitable[tuple[Dict[uuid.UUID, List[str]], List[str]]]]] = None,
     priority: int = 80,
     account_filter: Optional[Callable[[List[TgAccount]], Any]] = None,
+    account_filter_empty_detail: str = (
+        "选中的号都不在目标群里：群发只发给群成员——先在「会话」里同步这些号的群列表，或关掉「只发给群成员」开关"
+    ),
     usable_only: bool = True,
 ) -> BulkResultResponse:
     """公共提交流程：解析账号范围 → 生成 batch_id → 每号一条任务（错峰入队）→ 审计 + 回执。
@@ -364,13 +367,13 @@ async def _submit_campaign(
     """
     accounts, scope, truncated = await _resolve_accounts(session, user, payload_scope, usable_only=usable_only)
     if account_filter is not None:
-        # 动作专属的二次筛选（群发用「这个号在不在目标群」）
+        # 动作专属的二次筛选（群发用「这个号在不在目标群」，找群用「已登录且持有租约」）
         before = len(accounts)
         accounts = await account_filter(accounts)
         if before and not accounts:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail="选中的号都不在目标群里：群发只发给群成员——先在「会话」里同步这些号的群列表，或关掉「只发给群成员」开关",
+                detail=account_filter_empty_detail,
             )
     # 无号自动补号：勾了这项、而可用的号不够承担这批目标时，自动从号池里补状态正常的号。
     # 运营不用手动一个个挑——号源少了任务会变慢，这个开关让系统自己把坑填上。

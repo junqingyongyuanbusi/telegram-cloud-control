@@ -21,7 +21,7 @@ from telethon.tl import types as tl_types
 
 import app.api.routers.group_intel as group_intel_router
 import app.services.group_search_pipeline as pipeline_mod
-from app.models import GroupProfile, TaskStatus, UserRole
+from app.models import AccountStatus, GroupProfile, GroupSearchMatch, TaskStatus, UserRole
 from app.schemas.group_intel import PreciseSearchRequest
 from app.services.group_discovery import ExtractedLink
 from app.services.group_intel import upsert_profile
@@ -930,6 +930,208 @@ async def test_batch_endpoint_dedup_merge() -> None:
     assert out.ai_notes == ["note-a", "note-b"]
 
 
+async def test_channel_stats_and_resolve_links_starvation() -> None:
+    """25 个频道种子不得饿死外链解析与候选验活，且广播频道不再重复计入 rejected。"""
+    seeds = [
+        FakeChannel(
+            5000 + i,
+            f"FX Broadcast {i}",
+            username=f"fx_bc_{i}",
+            megagroup=False,
+            broadcast=True,
+            participants_count=1000 + i,
+        )
+        for i in range(25)
+    ]
+    existing_grp = FakeChannel(5101, "FX Existing Active", username="fx_existing_active", megagroup=True, participants_count=350)
+    resolved_grp = FakeChannel(5100, "FX Resolved Active", username="starved_group", megagroup=True, participants_count=420)
+
+    http_routes = {
+        "https://t.me/s/fx_bc_24": (200, '<div class="tgme_widget_message_text">join https://t.me/starved_group</div>'),
+        "https://t.me/starved_group": (
+            200,
+            '<div class="tgme_page_title">FX Resolved Active</div>'
+            '<div class="tgme_page_extra">420 members</div>'
+            '<div class="tgme_page_description">Cộng đồng chia sẻ tín hiệu vàng miễn phí</div>',
+        ),
+    }
+
+    client = FakeTelethonClient(
+        contacts_map={"forex": [*seeds, existing_grp]},
+        resolve_map={"starved_group": resolved_grp},
+        full_map={
+            5100: _make_full(about="Cộng đồng chia sẻ tín hiệu vàng miễn phí", participants_count=420),
+            5101: _make_full(about="English forex active group", participants_count=350),
+        },
+        messages_map={
+            5100: [_make_msg("hi!", days_ago=1)],
+            5101: [_make_msg("active!", days_ago=1)],
+        },
+    )
+    async with _make_mock_http(http_routes) as http_client:
+        worker = FakeWorker(client, http_client=http_client)
+        session = FakeSession()
+        res = await worker._search_groups(
+            session,
+            SimpleNamespace(id=uuid.uuid4(), payload={"keywords": ["forex"], "rpc_budget": 45, "active_only": True}),
+            SimpleNamespace(id=uuid.uuid4()),
+        )
+
+    # 广播频道只算进 channels，不重复算进 rejected
+    assert res["metrics"]["channels"] == 25, res["metrics"]
+    assert res["metrics"]["rejected"] == 0, res["metrics"]
+    # 外链解析与候选验活均未被 25 个频道种子饿死
+    assert res["metrics"]["links_resolved"] >= 1, res["metrics"]
+    assert 5100 in session.matches and session.matches[5100]["status"] == "accepted"
+    assert 5101 in session.matches and session.matches[5101]["status"] == "accepted"
+    assert session.matches[5100]["raw"]["type_reason"] == "ok"
+    assert "tín hiệu vàng" in session.matches[5100]["raw"]["about"]
+
+
+async def test_save_search_match_and_dispatch_filter() -> None:
+    """验证：1) 找群派发只留已登录且持有租约的可运行号；2) needs_review 一键入库；3) 批次排序 accepted 优先。"""
+    now = datetime.now(tz=timezone.utc)
+    a_ok = SimpleNamespace(id=uuid.uuid4(), status=AccountStatus.healthy, session_enc="enc")
+    a_lim = SimpleNamespace(id=uuid.uuid4(), status=AccountStatus.limited, session_enc="enc")
+    a_froz = SimpleNamespace(id=uuid.uuid4(), status=AccountStatus.frozen, session_enc="enc")
+    a_unleased = SimpleNamespace(id=uuid.uuid4(), status=AccountStatus.healthy, session_enc="enc")
+    a_dead = SimpleNamespace(id=uuid.uuid4(), status=AccountStatus.dead, session_enc="enc")
+    a_disabled = SimpleNamespace(id=uuid.uuid4(), status=AccountStatus.disabled, session_enc="enc")
+    a_code = SimpleNamespace(id=uuid.uuid4(), status=AccountStatus.needs_code, session_enc="enc")
+    a_nosess = SimpleNamespace(id=uuid.uuid4(), status=AccountStatus.healthy, session_enc=None)
+    leased_ids = {a_ok.id, a_lim.id, a_froz.id, a_dead.id, a_disabled.id, a_code.id, a_nosess.id}
+
+    class _FilterSession:
+        async def scalars(self, _stmt: Any) -> list[Any]:
+            return list(leased_ids)
+
+    filtered = await group_intel_router._filter_search_accounts(
+        _FilterSession(),
+        [a_ok, a_lim, a_froz, a_unleased, a_dead, a_disabled, a_code, a_nosess],
+    )
+    assert [a.id for a in filtered] == [a_ok.id, a_lim.id, a_froz.id]
+
+    # 一键入库：保留 about 并触发语言/国家推断，且把状态升为 accepted
+    acc_id = uuid.uuid4()
+    match_id = uuid.uuid4()
+    task_id = uuid.uuid4()
+    match_obj = GroupSearchMatch(
+        id=match_id,
+        task_id=task_id,
+        account_id=acc_id,
+        profile_id=None,
+        tg_chat_id=6100,
+        title="Forex Gold Global",
+        username="fx_vn_review",
+        member_count=240,
+        source="contacts_search",
+        query="forex",
+        keywords=["forex"],
+        relevance_score=55,
+        breakdown={},
+        matched_keywords=["forex"],
+        discovery_sources=["contacts_search"],
+        language="vi",
+        country="VN",
+        topic="forex",
+        status="needs_review",
+        reasons=["未完成活跃度校验"],
+        raw={
+            "type_reason": "ok",
+            "about": "Cộng đồng giao dịch Forex Việt Nam",
+            "send_permission": "open",
+            "verification_status": "full",
+            "country_source": "inferred",
+        },
+    )
+
+    class _SaveSession(FakeSession):
+        def __init__(self) -> None:
+            super().__init__()
+            self.committed = False
+            self.audits: list[Any] = []
+
+        async def get(self, model: Any, pk: Any) -> Any:
+            if model is GroupSearchMatch and pk == match_id:
+                return match_obj
+            return None
+
+        def add(self, obj: Any) -> None:
+            if isinstance(obj, GroupProfile):
+                if getattr(obj, "id", None) is None:
+                    obj.id = uuid.uuid4()
+                if getattr(obj, "created_at", None) is None:
+                    obj.created_at = now
+                if getattr(obj, "member_sampled", None) is None:
+                    obj.member_sampled = 0
+                self.profiles[int(obj.tg_chat_id)] = obj
+            else:
+                self.audits.append(obj)
+
+        async def commit(self) -> None:
+            self.committed = True
+
+    save_sess = _SaveSession()
+    admin_user = SimpleNamespace(id=uuid.uuid4(), role=UserRole.admin)
+    saved = await group_intel_router.save_search_match(match_id=match_id, session=save_sess, user=admin_user)
+    assert saved.ok and saved.status == "accepted"
+    assert match_obj.status == "accepted" and match_obj.profile_id == saved.profile_id
+    assert save_sess.committed is True
+    assert 6100 in save_sess.profiles
+    assert save_sess.profiles[6100].about == "Cộng đồng giao dịch Forex Việt Nam"
+    assert save_sess.profiles[6100].language == "vi"
+
+    # 批次排序：accepted (score 60) 必须排在 needs_review (score 90) 前面
+    b_id = uuid.uuid4()
+    bt_id = uuid.uuid4()
+    batch_rows = [
+        SimpleNamespace(
+            id=uuid.uuid4(), task_id=bt_id, profile_id=None, tg_chat_id=7001,
+            title="High Score Review", username="hs_rev", member_count=500,
+            source="contacts_search", query="forex", relevance_score=90,
+            breakdown={}, matched_keywords=["forex"], discovery_sources=["contacts_search"],
+            source_counts={}, evidence=[], verification_tier="tg_verified", trust_bonus=0,
+            language="en", country=None, topic="forex", status="needs_review",
+            reasons=["未完成活跃度校验"], raw={"type_reason": "ok"}, created_at=now,
+        ),
+        SimpleNamespace(
+            id=uuid.uuid4(), task_id=bt_id, profile_id=uuid.uuid4(), tg_chat_id=7002,
+            title="Accepted Group", username="acc_grp", member_count=200,
+            source="contacts_search", query="forex", relevance_score=60,
+            breakdown={}, matched_keywords=["forex"], discovery_sources=["contacts_search"],
+            source_counts={}, evidence=[], verification_tier="tg_verified", trust_bonus=0,
+            language="en", country=None, topic="forex", status="accepted",
+            reasons=["近90天活跃"], raw={"type_reason": "ok"}, created_at=now,
+        ),
+    ]
+
+    class _Stream:
+        def __init__(self, items: list[Any]) -> None:
+            self._items = items
+        def __aiter__(self):
+            self._i = 0
+            return self
+        async def __anext__(self):
+            if self._i >= len(self._items):
+                raise StopAsyncIteration
+            v = self._items[self._i]
+            self._i += 1
+            return v
+        async def close(self) -> None:
+            return None
+
+    class _OrderSession:
+        async def scalars(self, _stmt: Any) -> list[Any]:
+            return [SimpleNamespace(id=bt_id, status=TaskStatus.completed, result={})]
+        async def stream_scalars(self, _stmt: Any) -> _Stream:
+            return _Stream(batch_rows)
+
+    batch_out = await group_intel_router.get_precise_batch(
+        batch_id=b_id, status_filter=None, limit=300, session=_OrderSession(), user=admin_user
+    )
+    assert [m.tg_chat_id for m in batch_out.matches] == [7002, 7001], [m.tg_chat_id for m in batch_out.matches]
+
+
 async def _run_all() -> None:
     async def _no_sleep(*_args: Any, **_kwargs: Any) -> None:
         return None
@@ -945,6 +1147,8 @@ async def _run_all() -> None:
         await test_floodwait_short_continue_and_long_converge()
         await test_rpc_budget_reservation_and_savepoint_isolation()
         await test_batch_endpoint_dedup_merge()
+        await test_channel_stats_and_resolve_links_starvation()
+        await test_save_search_match_and_dispatch_filter()
     finally:
         pipeline_mod.sleep_human = orig_sleep
 

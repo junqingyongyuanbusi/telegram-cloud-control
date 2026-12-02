@@ -103,6 +103,30 @@ def main() -> None:
     vn_expanded = [item.query for item in expand_queries(["crypto"], regions=["VN"], max_queries=30)]
     assert any("hanoi" in q.casefold() or "vietnam" in q.casefold() for q in vn_expanded), vn_expanded
 
+    # 非英语关键词（无 regions）短词召回：优先生成本语种短词，不把英文 group/chat 强拼到越/中/俄/阿语后。
+    vi_short = build_short_queries(["nhóm forex"], regions=(), limit=20, strict_topic=True)
+    vi_queries = [q.query for q in vi_short]
+    assert any("tín hiệu forex" in q.casefold() or "cộng đồng forex" in q.casefold() for q in vi_queries), vi_queries
+    assert vi_short[0].lang == "vi", vi_short[:3]
+    assert not any(q.casefold().endswith(" group") for q in vi_queries[:5]), vi_queries
+
+    zh_short = [q.query for q in build_short_queries(["外汇 交流"], regions=(), limit=20, strict_topic=True)]
+    assert any("外汇 群" in q or "外汇 交流群" in q for q in zh_short), zh_short
+    assert not any(q.endswith(" group") or q.endswith(" chat") for q in zh_short), zh_short
+    assert zh_short[0] != "forex", zh_short[:5]
+
+    ru_short = [q.query for q in build_short_queries(["группа форекс"], regions=(), limit=20, strict_topic=True)]
+    assert any("форекс" in q.casefold() and ("чат" in q.casefold() or "группа" in q.casefold()) for q in ru_short), ru_short
+    assert not any(q.endswith(" group") or q.endswith(" 群") for q in ru_short), ru_short
+
+    ar_short = [q.query for q in build_short_queries(["قروب فوركس"], regions=(), limit=20, strict_topic=True)]
+    assert any("فوركس" in q for q in ar_short), ar_short
+    assert not any(q.endswith(" group") or q.endswith(" 群") for q in ar_short), ar_short
+
+    # 英文关键词带隐含非英语国家名时，自动补出当地语种短词。
+    vn_en_short = [q.query for q in build_short_queries(["forex vietnam"], regions=(), limit=20, strict_topic=True)]
+    assert any("nhóm forex" in q.casefold() or "tín hiệu forex" in q.casefold() for q in vn_en_short), vn_en_short
+
     print("group_search_check: ok")
 
 

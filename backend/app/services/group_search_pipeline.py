@@ -690,8 +690,10 @@ class _RunState:
         self.rpc_budget = config.rpc_budget
         if self.rpc_budget >= 20:
             self.reserved_rpc = min(max(10, int(self.rpc_budget * 0.40)), self.rpc_budget - 5)
+            self.verify_reserve = min(max(4, int(self.reserved_rpc * 0.35)), max(0, self.reserved_rpc - 2))
         else:
             self.reserved_rpc = 0
+            self.verify_reserve = 0
         self.discovery_rpc_cap = max(1, self.rpc_budget - self.reserved_rpc)
 
         self.flood_hit: Optional[int] = None
@@ -731,11 +733,16 @@ class _RunState:
         if cleaned and cleaned not in self.ai_notes:
             self.ai_notes.append(cleaned)
 
-    def take_rpc(self, cost: int = 1) -> bool:
+    @property
+    def remaining_rpc(self) -> int:
+        return max(0, self.rpc_budget - self.metrics["rpc_used"])
+
+    def take_rpc(self, cost: int = 1, *, reserve: int = 0) -> bool:
         if self.flood_hit:
             return False
-        if self.metrics["rpc_used"] + cost > self.rpc_budget:
-            if not self.budget_hit:
+        limit = max(0, self.rpc_budget - max(0, reserve))
+        if self.metrics["rpc_used"] + cost > limit:
+            if reserve == 0 and not self.budget_hit:
                 self.budget_hit = True
                 self.push_note(f"达到单账号 Telegram RPC 预算上限({self.rpc_budget})，已转入核验落库")
             return False
@@ -1223,15 +1230,25 @@ async def _stage_expand_linked_chats(
     client: Any,
     pool: CandidatePool,
     state: _RunState,
+    *,
+    has_harvested_links: bool = False,
 ) -> None:
-    """Step C：对所有频道种子（含推荐/帖子/Story 新频道）批量 GetFullChannel 拆出 linked_chat 讨论组。"""
+    """Step C：对频道种子（按规模/公开性优先）GetFullChannel 拆出 linked_chat 讨论组，并为外链解析与验活留预算。"""
 
-    seeds = list(pool.channel_seeds.values())[:50]
+    available = max(0, state.remaining_rpc - state.verify_reserve)
+    if available <= 0:
+        return
+    seed_cap = min(25, max(1, available // 2)) if has_harvested_links else min(35, available)
+    seeds = sorted(
+        pool.channel_seeds.values(),
+        key=lambda s: (int(getattr(s, "participants_count", 0) or 0), bool(getattr(s, "username", None))),
+        reverse=True,
+    )[:seed_cap]
     primary_kw = state.config.keywords[0] if state.config.keywords else ""
     for idx, seed in enumerate(seeds):
         if state.flood_hit or state.budget_hit:
             break
-        if not state.take_rpc():
+        if not state.take_rpc(reserve=state.verify_reserve):
             break
         seed_id = int(getattr(seed, "id", 0) or 0)
         try:
@@ -1248,7 +1265,7 @@ async def _stage_expand_linked_chats(
             None,
         )
         if linked is None:
-            if not state.take_rpc():
+            if not state.take_rpc(reserve=state.verify_reserve):
                 continue
             try:
                 linked = await client.get_entity(tl_types.PeerChannel(linked_id))
@@ -1291,9 +1308,18 @@ async def _stage_resolve_links(
         if getattr(s, "username", None)
     )
 
+    priority_map = {
+        SearchSource.CANDIDATE_LINK.value: 0,
+        SearchSource.JOINED_GROUP_GRAPH.value: 1,
+    }
+    prioritized_links = sorted(
+        harvested_links,
+        key=lambda item: priority_map.get(normalize_search_source(item[0]), 2),
+    )
+
     deduped: list[tuple[str, ExtractedLink, str]] = []
     seen_keys: set[tuple[str, str]] = set()
-    for src, link, query in harvested_links:
+    for src, link, query in prioritized_links:
         if link.kind == "username" and link.value.casefold() in known_usernames:
             continue
         key = (link.kind, link.value.casefold())
@@ -1316,8 +1342,13 @@ async def _stage_resolve_links(
     primary_kw = state.config.keywords[0] if state.config.keywords else ""
     for idx, (link, pre_tme) in enumerate(kept_pairs):
         src, query = meta_by_key[(link.kind, link.value.casefold())]
-        if state.flood_hit or not state.take_rpc():
-            pool.add_pending_link(link, source=src, query=query)
+        if state.flood_hit or not state.take_rpc(reserve=state.verify_reserve):
+            reason = (
+                "已预留 RPC 给候选验活，暂未解析该外链"
+                if state.verify_reserve > 0 and state.remaining_rpc <= state.verify_reserve
+                else "未在预算内完成实体验证"
+            )
+            pool.add_pending_link(link, source=src, query=query, reason=reason)
             continue
 
         def _on_chat(chat: Any, source_tag: str, seed_id: Optional[int]) -> None:
@@ -1551,14 +1582,22 @@ async def _stage_screen_and_persist(
             fields["invite_link"] = inv
 
         primary_source = str(cand.sources[0] if cand.sources else SearchSource.CONTACTS_SEARCH.value)[:24]
+        _, type_reason = discussion_verdict(chat)
         match_raw: dict[str, Any] = {
             **flags,
+            "type_reason": type_reason,
             "message_hits": cand.message_hits,
             "source_counts": dict(cand.source_counts),
             "evidence": list(cand.evidence[:15]),
             "verification_tier": "tg_verified",
             "joined": cand.joined,
         }
+        if about:
+            match_raw["about"] = about[:2000]
+        if inv:
+            match_raw["invite_link"] = inv
+        if result.country_source:
+            match_raw["country_source"] = result.country_source
         if cand.activity:
             match_raw["activity"] = cand.activity
         if tme_info:
@@ -1644,7 +1683,9 @@ async def _stage_screen_and_persist(
             logger.debug("精准检索落档失败 tg_chat_id=%s: %s", chat_id, exc)
             continue
 
-        state.metrics[result.status] += 1
+        # 广播频道只算进 channels 种子统计，不重复计入 rejected（讨论组排除数）
+        if result.is_supergroup or result.status != "rejected":
+            state.metrics[result.status] += 1
 
 
 # ---------------------------------------------------------------- 主入口
@@ -1682,6 +1723,7 @@ async def run_free_discussion_search(
         for q in build_short_queries(
             config.keywords,
             regions=regions,
+            languages=config.languages,
             limit=20,
             strict_topic=True,
         )
@@ -1757,7 +1799,9 @@ async def run_free_discussion_search(
         )
         await _stage_channel_recommendations(client, pool, state)
         await _stage_harvest_channel_links(client, pool, state, harvested_links, http_client=http_client)
-        await _stage_expand_linked_chats(client, pool, state)
+        await _stage_expand_linked_chats(
+            client, pool, state, has_harvested_links=bool(harvested_links)
+        )
         await _stage_resolve_links(
             client,
             session,

@@ -126,6 +126,10 @@
       "needs_review": "未确认",
       "rejected": "未达标"
     },
+    "actions": {
+      "saveToProfile": "入库",
+      "savedToProfile": "已将「{{title}}」加入群档案"
+    },
     "pendingColumns": {
       "url": "公开候选链接",
       "source": "发现来源",
