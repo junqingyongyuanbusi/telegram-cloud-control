@@ -5,7 +5,7 @@
  * 其余动作（批量私信 / 退群 / 强拉 / 批量改资料 / 吵群 / 拟人发言）保留代码但不在 UI 露出。
  * 提交后后端按「一号一任务」入队，结果弹窗复用 BulkResultModal；执行进度看「批次进度」。
  */
-import { createContext, useContext, useEffect, useState } from 'react';
+import { createContext, useContext, useEffect, useRef, useState } from 'react';
 import { Navigate, useLocation, useNavigate, useParams } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import {
@@ -46,6 +46,7 @@ import BulkResultModal from '../features/accounts/BulkResultModal';
 import AccountPickerModal from '../components/AccountPickerModal';
 import MaterialThumb from '../features/materials/MaterialThumb';
 import MaterialPreview from '../features/materials/MaterialPreview';
+import { compressImage } from '../features/materials/compressImage';
 import { downloadMaterial } from '../features/materials/materialMedia';
 import MaterialPicker from '../features/materials/MaterialSelect';
 import GroupIntelPickerButton from '../features/group/GroupIntelPicker';
@@ -318,9 +319,12 @@ function MaterialsTab() {
   const [uploadName, setUploadName] = useState('');
   const [uploadCaption, setUploadCaption] = useState('');
   const [uploading, setUploading] = useState(false);
+  const [compressing, setCompressing] = useState(false);
   const [uploadPercent, setUploadPercent] = useState<number | null>(null);
   const [uploadBytes, setUploadBytes] = useState<{ loaded: number; total: number } | null>(null);
+  const [uploadSpeed, setUploadSpeed] = useState(0);
   const [pendingFile, setPendingFile] = useState<File | null>(null);
+  const uploadStartedAt = useRef(0);
   const [previewing, setPreviewing] = useState<MaterialOut | null>(null);
 
   /** 增删后的刷新：页码变了交给 useAsyncData 的依赖重新取数，没变就原地刷新 */
@@ -386,11 +390,18 @@ function MaterialsTab() {
     }
     const baseName = uploadName.trim() || file.name.replace(/\.[^.]+$/, '');
     setUploading(true);
+    setCompressing(true);
     setUploadPercent(0);
     setUploadBytes({ loaded: 0, total: file.size });
     try {
-      await materialApi.upload(baseName, file, uploadCaption.trim() || undefined, (progress) => {
+      const payload = await compressImage(file);
+      setCompressing(false);
+      setUploadBytes({ loaded: 0, total: payload.size });
+      uploadStartedAt.current = Date.now();
+      await materialApi.upload(baseName, payload, uploadCaption.trim() || undefined, (progress) => {
         setUploadBytes({ loaded: progress.loaded, total: progress.total });
+        const elapsed = (Date.now() - uploadStartedAt.current) / 1000;
+        setUploadSpeed(elapsed > 0 ? progress.loaded / elapsed : 0);
         // 浏览器只保证数据交到了本机网络栈；服务端写完盘才算完成，先停在 99 等响应
         setUploadPercent(progress.percent == null ? null : Math.min(99, progress.percent));
       });
@@ -403,8 +414,10 @@ function MaterialsTab() {
       /* client 已统一提示，保留名称、配文和已选文件方便重试 */
     } finally {
       setUploading(false);
+      setCompressing(false);
       setUploadBytes(null);
       setUploadPercent(null);
+      setUploadSpeed(0);
     }
   };
 
@@ -596,18 +609,23 @@ function MaterialsTab() {
                       <Spin />
                     </p>
                     <p className="ant-upload-text">
-                      {uploadBytes && uploadBytes.loaded < uploadBytes.total
-                        ? t('campaigns:materials.uploadProgress', {
-                            loaded: formatBytes(uploadBytes.loaded),
-                            total: formatBytes(uploadBytes.total),
-                          })
-                        : t('campaigns:materials.uploadSaving')}
+                      {compressing
+                        ? t('campaigns:materials.compressing')
+                        : uploadBytes && uploadBytes.loaded < uploadBytes.total
+                          ? t('campaigns:materials.uploadProgress', {
+                              loaded: formatBytes(uploadBytes.loaded),
+                              total: formatBytes(uploadBytes.total),
+                              speed: formatBytes(uploadSpeed),
+                            })
+                          : t('campaigns:materials.uploadSaving')}
                     </p>
-                    <Progress
-                      percent={uploadPercent ?? 0}
-                      status="active"
-                      style={{ maxWidth: 320, margin: '0 auto' }}
-                    />
+                    {compressing ? null : (
+                      <Progress
+                        percent={uploadPercent ?? 0}
+                        status="active"
+                        style={{ maxWidth: 320, margin: '0 auto' }}
+                      />
+                    )}
                   </>
                 ) : pendingFile ? (
                   <>
