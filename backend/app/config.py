@@ -121,6 +121,7 @@ class Settings(BaseSettings):
     feishu_field_time: str = "时间"
     feishu_field_trace: str = "追参编号"
     feishu_field_link: str = "发送链接"
+    feishu_field_country: str = "国家/地区"
 
     # ---------- 账号矩阵：节流与防封 ----------
     # 号龄养号阶梯之外的全局上限（阶梯见 services/throttle.py 的 WARMUP_LADDER）

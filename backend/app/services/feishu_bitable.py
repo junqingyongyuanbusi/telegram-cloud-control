@@ -106,6 +106,38 @@ async def field_types(client: httpx.AsyncClient, token: str, app_token_value: st
     return types
 
 
+#: 群档案里的 ISO-2 国家码 → 飞书「国家/地区」多选列的选项名。
+#: 只映射含义明确的；RU/UZ/CN 等在表里没有对应选项，留空让人工补。
+_COUNTRY_LABELS = {
+    "VN": "越南 （Vietnam）",
+    "TH": "泰国 （Thailand）",
+    "ID": "印尼 （Indonesia）",
+    "IN": "印度 （India）",
+    "MY": "马来西亚 （Malaysia）",
+    "KR": "韩国（Korea）",
+    "JP": "日本 （Japan）",
+    "TW": "台湾 （Taiwan）",
+    "BR": "巴西 (Brazil)",
+    "AE": "中东 （Mena）",
+    "SA": "中东 （Mena）",
+    "EG": "中东 （Mena）",
+    "DE": "欧洲 + 北美（Europe）",
+    "GB": "欧洲 + 北美（Europe）",
+    "FR": "欧洲 + 北美（Europe）",
+    "IT": "欧洲 + 北美（Europe）",
+    "ES": "拉美 - 西语（ Spain）",
+    "MX": "拉美 - 西语（ Spain）",
+    "AR": "拉美 - 西语（ Spain）",
+    "CO": "拉美 - 西语（ Spain）",
+    "PT": "拉美 - 葡语 （Portuguese）",
+}
+
+
+def country_label(code: str) -> str:
+    """ISO-2 国家码 → 表格选项名；没有对应选项时返回空串，不猜。"""
+    return _COUNTRY_LABELS.get((code or "").strip().upper(), "")
+
+
 def _field_name(types: dict[str, int], wanted: str) -> str:
     """配置的列名在飞书里常带后缀（如「时间 - Date」），按前半段再匹配一次。"""
     if not wanted:
@@ -119,7 +151,12 @@ def _field_name(types: dict[str, int], wanted: str) -> str:
 
 
 def record_fields(
-    *, link: str, sent_at: Optional[datetime], trace: str, types: Optional[dict[str, int]] = None
+    *,
+    link: str,
+    sent_at: Optional[datetime],
+    trace: str,
+    country: str = "",
+    types: Optional[dict[str, int]] = None,
 ) -> dict[str, Any]:
     """按列类型拼一行记录。日期列要毫秒时间戳，链接列要 {link, text}，文本列给字符串即可。"""
     types = types or {}
@@ -144,11 +181,20 @@ def record_fields(
         kind = types.get(link_name)
         values[link_name] = link if kind in (1, 2) else {"link": link, "text": link}
 
+    country_name = _field_name(types, settings.feishu_field_country)
+    label = country_label(country)
+    kind = types.get(country_name) if country_name else None
+    # 多选列要数组，单选/文本列给字符串；没有对应选项或列类型读不到就不写，避免整行被拒
+    if label and kind == 4:
+        values[country_name] = [label]
+    elif label and kind in (1, 3):
+        values[country_name] = label
+
     return values
 
 
 async def push_material_sent(
-    *, link: str, sent_at: Optional[datetime] = None, trace: str = ""
+    *, link: str, sent_at: Optional[datetime] = None, trace: str = "", country: str = ""
 ) -> bool:
     """写一行「发送记录」。未配置 / 无链接 / 任何异常都返回 False，不抛出。"""
     if not enabled() or not link:
@@ -165,7 +211,11 @@ async def push_material_sent(
             resp = await client.post(
                 f"{_BASE}/bitable/v1/apps/{token_app}/tables/{settings.feishu_bitable_table_id}/records",
                 headers=_headers(token),
-                json={"fields": record_fields(link=link, sent_at=sent_at, trace=trace, types=types)},
+                json={
+                    "fields": record_fields(
+                        link=link, sent_at=sent_at, trace=trace, country=country, types=types
+                    )
+                },
             )
             data = resp.json()
             if int(data.get("code") or 0) != 0:

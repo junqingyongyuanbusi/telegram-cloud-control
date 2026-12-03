@@ -60,6 +60,7 @@ from app.models import (
     Dialog,
     DialogChannel,
     DialogKind,
+    GroupProfile,
     MATERIAL_KIND_LABELS,
     Material,
     MaterialKind,
@@ -808,6 +809,33 @@ class CampaignTasksMixin:
 
     # ---------------- 素材群发 ----------------
 
+    async def _group_country(self, session: Any, account: TgAccount, entity: Any) -> str:
+        """目标群档案里的国家码；优先本账号采的档案，没有就取同群任意一份。
+
+        回传是尽力而为：实体或查询异常都不影响发送，查不到就当空。
+        """
+        try:
+            chat_id = utils.get_peer_id(entity)
+        except TypeError:
+            chat_id = getattr(entity, "id", None)
+        if chat_id is None:
+            return ""
+        try:
+            own = await session.scalar(
+                select(GroupProfile.country)
+                .where(GroupProfile.tg_chat_id == chat_id, GroupProfile.account_id == account.id)
+                .limit(1)
+            )
+            if own:
+                return str(own)
+            other = await session.scalar(
+                select(GroupProfile.country).where(GroupProfile.tg_chat_id == chat_id).limit(1)
+            )
+            return str(other or "")
+        except Exception:  # noqa: BLE001 - 回传是尽力而为，查不到就不写国家
+            self.log.debug("查询群档案国家失败", exc_info=True)
+            return ""
+
     async def _material_send(self, session: Any, task: Task, account: Optional[TgAccount]) -> dict:
         """素材群发：按素材库内容发给指定群或逐个私信目标。"""
         assert account is not None
@@ -905,6 +933,7 @@ class CampaignTasksMixin:
                         link=link,
                         sent_at=getattr(sent_msg, "date", None),
                         trace=str(material.name or "").strip() or f"#{str(material.id)[:8]}",
+                        country=await self._group_country(session, account, entity),
                     )
                     if link
                     else False
