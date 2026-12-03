@@ -22,6 +22,7 @@ class SearchSource(str, Enum):
     CHANNEL_MESSAGE_LINK = "channel_message_link"
     JOINED_GROUP_GRAPH = "joined_group_graph"
     CANDIDATE_LINK = "candidate_link"
+    EXTERNAL_WEB = "external_web"
     TME_PREVIEW = "tme_preview"
 
 
@@ -48,6 +49,7 @@ SEARCH_SOURCE_LABELS: dict[str, str] = {
     SearchSource.CHANNEL_MESSAGE_LINK.value: "频道外链",
     SearchSource.JOINED_GROUP_GRAPH.value: "已入群图谱",
     SearchSource.CANDIDATE_LINK.value: "人工候选链接",
+    SearchSource.EXTERNAL_WEB.value: "t.me 网页搜索",
     SearchSource.TME_PREVIEW.value: "t.me公开页",
 }
 
@@ -74,11 +76,11 @@ JOINED_GRAPH_SOURCES: frozenset[str] = frozenset(
     }
 )
 
-#: 外部非 TG 原生入口（必须先走 ResolveUsername/CheckChatInvite 实体验证；保留 external_web 兼容旧库）
+#: 外部非 TG 原生来源（必须先走 ResolveUsername / CheckChatInvite 实体验证）
 EXTERNAL_SOURCES: frozenset[str] = frozenset(
     {
         SearchSource.CANDIDATE_LINK.value,
-        "external_web",
+        SearchSource.EXTERNAL_WEB.value,
     }
 )
 

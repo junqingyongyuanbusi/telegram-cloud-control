@@ -7,14 +7,17 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import random
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Any, Optional
+from unittest.mock import patch
 
 import httpx
+from pydantic import SecretStr
 from telethon import functions
 from telethon.errors import FloodWaitError
 from telethon.tl import types as tl_types
@@ -1132,6 +1135,97 @@ async def test_save_search_match_and_dispatch_filter() -> None:
     assert [m.tg_chat_id for m in batch_out.matches] == [7002, 7001], [m.tg_chat_id for m in batch_out.matches]
 
 
+async def test_message_budget_and_hashtag_stage_order() -> None:
+    client = FakeTelethonClient()
+    async with _make_mock_http({}) as http_client:
+        worker = FakeWorker(client, http_client=http_client)
+        task = SimpleNamespace(id=uuid.uuid4(), attempts=2, payload={
+            "keywords": [f"market{i}" for i in range(20)], "rpc_budget": 180,
+        })
+        recorded_requests: list[Any] = []
+
+        async def record_joined(*_args: Any, **_kwargs: Any) -> None:
+            recorded_requests.extend(req for _, req in client.calls)
+
+        with patch.object(pipeline_mod, "_stage_joined_groups", side_effect=record_joined):
+            await worker._search_groups(FakeSession(), task, SimpleNamespace(id=uuid.uuid4()))
+
+    searches = [req.q for req in recorded_requests if isinstance(req, functions.messages.SearchGlobalRequest)]
+    assert len(searches) == len(set(searches)) == 10
+    request_types = list(dict.fromkeys(map(type, recorded_requests)))
+    channel_search = functions.channels.SearchPostsRequest
+    stories_search = functions.stories.SearchPostsRequest
+    assert channel_search in request_types
+    assert request_types.index(channel_search) < request_types.index(stories_search)
+
+
+async def test_web_results_use_telegram_verification() -> None:
+    web_requests: list[str] = []
+    http_hosts: set[str] = set()
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        http_hosts.add(request.url.host)
+        if request.url.host == "t.me":
+            # t.me 预览补全对网页来源同样生效；这里返回 404 表示拿不到简介，不影响后续 RPC 核验。
+            return httpx.Response(404)
+        assert request.url.host == "google.serper.dev"
+        assert request.headers["X-API-KEY"] == "test-token"
+        web_requests.append(json.loads(request.content)["q"])
+        results = [
+            {"link": "https://project.example/community", "title": "Join https://t.me/ForexWebsiteOnly"},
+            {"link": "https://t.me/ForexPublic"},
+            {"link": "https://t.me/s/ForexRestricted/42"},
+        ]
+        return httpx.Response(200, json={"organic": results})
+
+    group = FakeChannel(8001, "Forex Public Discussion", username="forexpublic", participants_count=300)
+    restricted = FakeChannel(8002, "Forex Restricted Discussion", username="forexrestricted", participants_count=300,
+                             send_messages_banned=True)
+    client = FakeTelethonClient(
+        resolve_map={"forexpublic": group, "forexrestricted": restricted},
+        full_map={8001: None},  # No metadata from Telegram; do not fall back to visiting the search result.
+        messages_map={8001: [_make_msg("forex discussion", days_ago=1)]},
+    )
+    settings = SimpleNamespace(
+        external_search_enabled=True,
+        external_search_engine_provider="serper",
+        external_search_engine_base_url="",
+        external_search_engine_api_key=SecretStr("test-token"),
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle), follow_redirects=True) as http_client:
+        worker = FakeWorker(client, http_client=http_client)
+
+        async def run(index: int, attempts: int, rpc_budget: int = 180) -> tuple[FakeSession, dict]:
+            session = FakeSession()
+            task = SimpleNamespace(id=uuid.uuid4(), attempts=attempts, payload={
+                "keywords": ["forex", "gold"], "account_index": index, "account_count": 2, "dispatch": "each",
+                "rpc_budget": rpc_budget,
+            })
+            result = await worker._search_groups(session, task, SimpleNamespace(id=uuid.uuid4()))
+            return session, result
+
+        with patch.object(pipeline_mod, "get_settings", return_value=settings):
+            session, result = await run(0, 1)
+            await run(1, 1)
+            await run(0, 2)
+            _, budget_result = await run(0, 1, rpc_budget=5)
+
+    first_attempt_queries = ['"forex" Telegram group site:t.me', '"gold" Telegram group site:t.me']
+    assert web_requests == first_attempt_queries * 2
+    assert http_hosts == {"google.serper.dev", "t.me"}
+    assert result["pending_candidates"] == []
+    assert {item["value"]: item["source"] for item in budget_result["pending_candidates"]} == {
+        "forexpublic": "external_web", "forexrestricted": "external_web",
+    }
+    assert session.matches[8001]["status"] == "accepted"
+    assert session.matches[8001]["discovery_sources"] == ["external_web"]
+    assert session.matches[8002]["status"] == "rejected"
+    assert session.matches[8002]["discovery_sources"] == ["external_web"]
+    assert [req.username for name, req in client.calls if name == "ResolveUsernameRequest"] == [
+        "forexpublic", "forexrestricted",
+    ]
+
+
 async def _run_all() -> None:
     async def _no_sleep(*_args: Any, **_kwargs: Any) -> None:
         return None
@@ -1148,6 +1242,8 @@ async def _run_all() -> None:
         await test_rpc_budget_reservation_and_savepoint_isolation()
         await test_batch_endpoint_dedup_merge()
         await test_channel_stats_and_resolve_links_starvation()
+        await test_message_budget_and_hashtag_stage_order()
+        await test_web_results_use_telegram_verification()
         await test_save_search_match_and_dispatch_filter()
     finally:
         pipeline_mod.sleep_human = orig_sleep

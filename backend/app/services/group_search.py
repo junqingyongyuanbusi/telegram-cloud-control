@@ -756,6 +756,43 @@ def expand_queries(
 _HASHTAG_SPLIT_RE = re.compile(r"[\s/|,;:+()\[\]{}!?~`\"'@#.$%^&*=\\-]+")
 
 
+MESSAGE_INTENT_SUFFIXES: dict[str, tuple[str, ...]] = {
+    "en": ("discussion", "community", "chat", "group"),
+    "zh": ("交流群", "讨论群", "社区"),
+    "th": ("กลุ่ม", "พูดคุย"),
+    "vi": ("thảo luận", "cộng đồng"),
+    "ms": ("kumpulan", "komuniti"),
+    "id": ("grup", "komunitas"),
+}
+
+
+def build_message_queries(
+    keywords: Sequence[str], *, regions: Sequence[str] = (), languages: Sequence[str] = ()
+) -> list[SearchQuery]:
+    """先用原词与地区/语言扩展词，再按意图后缀逐词铺开，最多 40 条。"""
+    base = expand_queries(keywords, max_queries=20)
+    locale = languages or (REGION_PROFILES.get(regions[0], {}).get("languages", ()) if regions else ())
+    suffixes = tuple(dict.fromkeys(
+        suffix for lang in (*locale, "en") for suffix in MESSAGE_INTENT_SUFFIXES.get(lang, ())
+    ))
+    queries = list(base)
+    seen = {item.query.casefold() for item in base}
+    for suffix in suffixes:
+        for item in base:
+            query = f"{item.keyword} {suffix}"
+            if len(query) <= MAX_QUERY_LEN and query.casefold() not in seen:
+                queries.append(SearchQuery(query, item.keyword, "message_intent"))
+                seen.add(query.casefold())
+            if len(queries) == 40:
+                return queries
+    for item in expand_queries(keywords, regions=regions, languages=languages, max_queries=60):
+        if item.query.casefold() not in seen:
+            queries.append(item)
+        if len(queries) == 40:
+            break
+    return queries
+
+
 def _clean_hashtag_token(token: str) -> str:
     """保留字母、组合音标（泰文等）、数字与下划线，去掉首尾下划线。"""
 

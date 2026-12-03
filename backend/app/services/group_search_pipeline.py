@@ -1,6 +1,7 @@
 """免费高召回 Telegram 讨论组搜索引擎。
 
-零付费接口、零外部搜索依赖、零 AI 复核；用清晰的阶段顺序把免费召回与硬校验串起来：
+The default path uses only free Telegram sources and public previews. An optional
+external search provider adds t.me web results, verified through the same Telegram path:
 1. 规划查询词（原词 + 地区/语言扩展 + 主题短词）与免费 hashtag；
 2. 免费多源召回：contacts.Search / messages.SearchGlobal / channels.SearchPosts(hashtag)
    / stories.SearchPosts(hashtag) / 已入群图谱 / 人工候选链接；
@@ -24,6 +25,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from telethon import functions
 from telethon.tl import types as tl_types
 
+from app.config import get_settings
 from app.models import (
     AccountStatus,
     Dialog,
@@ -61,11 +63,13 @@ from app.services.group_precision import (
 from app.services.group_search import (
     SearchQuery,
     build_hashtags,
+    build_message_queries,
     build_short_queries,
     clean_keyword,
     expand_queries,
 )
 from app.services.group_sources import SearchSource, normalize_search_source
+from app.services.group_web_search import search_web_links
 from app.worker.humanize import sleep_human
 from app.worker.telethon_account import (
     TaskFailure,
@@ -573,6 +577,7 @@ async def prescreen_tme_links(
     """在调 ResolveUsername 之前用 `t.me/<username>` 零 RPC 预筛，过滤死链与纯广播频道。
 
     网络异常或非 200 时 fail-open 保留链接，避免网络抖动漏掉有效群。
+    不跟随重定向，防止 t.me 链接把抓取带到任意主机。
     """
 
     if not links:
@@ -589,7 +594,7 @@ async def prescreen_tme_links(
             return
         async with sem:
             try:
-                resp = await client.get(tme_url(link.value))
+                resp = await client.get(tme_url(link.value), follow_redirects=False)
                 if resp.status_code != 200:
                     results[idx] = (link, None)
                     return
@@ -644,7 +649,8 @@ async def enrich_candidates_from_tme(
         nonlocal enriched, errors
         async with sem:
             try:
-                resp = await client.get(tme_url(username))
+                # 不跟随重定向：只认 t.me 自己返回的页面，避免被带到其他主机。
+                resp = await client.get(tme_url(username), follow_redirects=False)
                 if resp.status_code != 200:
                     return
                 parsed = parse_tme_page(resp.text, username=username)
@@ -851,7 +857,9 @@ async def _stage_contacts_search(
 ) -> None:
     """1a) contacts.SearchRequest：原词优先，再跑扩展词与短词，并预留发现配额给后续免费源。"""
 
+    # 预留消息搜索的份额。再留 1 个发现额度，避免 contacts 在极小预算下吃满整份配额。
     contacts_cap = max(len(state.config.keywords), int(state.discovery_rpc_cap * 0.55))
+    contacts_cap = min(contacts_cap, state.discovery_rpc_cap - _message_search_cap(state) - 1)
     ran = 0
     combined: list[tuple[SearchQuery, str]] = [
         *((q, SearchSource.CONTACTS_SEARCH.value) for q in primary_queries),
@@ -888,92 +896,58 @@ async def _stage_contacts_search(
             await sleep_human(0.8, 1.8, state.rng)
 
 
+def _message_search_cap(state: _RunState) -> int:
+    return min(10, max(1, state.discovery_rpc_cap // 4))
+
+
 async def _stage_global_messages(
     client: Any,
     pool: CandidatePool,
     state: _RunState,
     queries: Sequence[SearchQuery],
 ) -> None:
-    """1b) messages.SearchGlobalRequest：前 5 条词各翻最多 2 页，直接捕获活跃讨论组。"""
-
-    targets = list(queries[:5])
+    """1b) messages.SearchGlobalRequest：每条短语只取一页，优先覆盖更多不同短语。"""
+    targets = queries[:_message_search_cap(state)]
     for q_idx, item in enumerate(targets):
-        if state.flood_hit or state.discovery_budget_hit:
+        if state.flood_hit or not state.take_discovery_rpc():
             break
-        offset_rate = 0
-        offset_peer: Any = tl_types.InputPeerEmpty()
-        offset_id = 0
-        total_raw = 0
-        total_found = 0
-        for _page in range(2):
-            if state.flood_hit or not state.take_discovery_rpc():
-                break
-            try:
-                res = await client(
-                    functions.messages.SearchGlobalRequest(
-                        q=item.query,
-                        filter=tl_types.InputMessagesFilterEmpty(),
-                        min_date=None,
-                        max_date=None,
-                        offset_rate=offset_rate,
-                        offset_peer=offset_peer,
-                        offset_id=offset_id,
-                        limit=30,
-                    )
+        try:
+            res = await client(
+                functions.messages.SearchGlobalRequest(
+                    q=item.query,
+                    filter=tl_types.InputMessagesFilterEmpty(),
+                    min_date=None,
+                    max_date=None,
+                    offset_rate=0,
+                    offset_peer=tl_types.InputPeerEmpty(),
+                    offset_id=0,
+                    limit=30,
                 )
-            except BaseException as exc:  # noqa: BLE001
-                state.metrics["query_errors"] += 1
-                err = f"{type(exc).__name__}: {str(exc)[:160]}"
-                await state.record_keyword(
-                    item.query, SearchSource.GLOBAL_MESSAGE_SEARCH.value, status="error", raw=0, found=0, error=err
-                )
-                if await state.handle_rpc_exc(exc):
-                    return
-                break
-
-            chats = list(getattr(res, "chats", []) or [])
-            users = list(getattr(res, "users", []) or [])
-            msgs = list(getattr(res, "messages", []) or [])
-            chats_by_id = {int(getattr(c, "id", 0) or 0): c for c in chats if getattr(c, "id", None)}
-            users_by_id = {int(getattr(u, "id", 0) or 0): u for u in users if getattr(u, "id", None)}
-            hit_chat_ids = {
-                cid for msg in msgs if (cid := peer_chat_id(getattr(msg, "peer_id", None))) is not None
-            }
-            for cid, chat in chats_by_id.items():
-                if pool.add_chat(
-                    chat,
-                    source=SearchSource.GLOBAL_MESSAGE_SEARCH.value,
-                    query=item.query,
-                    keyword=item.keyword,
-                    message_hit=cid in hit_chat_ids,
-                ):
-                    total_found += 1
-            total_raw += len(chats)
-            state.metrics["message_queries_run"] += 1
-
-            next_rate = int(getattr(res, "next_rate", 0) or 0)
-            if not msgs or not next_rate:
-                break
-            last_msg = msgs[-1]
-            offset_rate = next_rate
-            offset_id = int(getattr(last_msg, "id", 0) or 0)
-            last_peer = getattr(last_msg, "peer_id", None)
-            last_cid = peer_chat_id(last_peer)
-            last_uid = int(getattr(last_peer, "user_id", 0) or 0) or None
-            offset_peer = (
-                (chats_by_id.get(last_cid) if last_cid else None)
-                or (users_by_id.get(last_uid) if last_uid else None)
-                or last_peer
-                or tl_types.InputPeerEmpty()
             )
-
-        await state.record_keyword(
-            item.query,
-            SearchSource.GLOBAL_MESSAGE_SEARCH.value,
-            status="ok",
-            raw=total_raw,
-            found=total_found,
-        )
+        except BaseException as exc:  # noqa: BLE001
+            state.metrics["query_errors"] += 1
+            err = f"{type(exc).__name__}: {str(exc)[:160]}"
+            await state.record_keyword(
+                item.query, SearchSource.GLOBAL_MESSAGE_SEARCH.value, status="error", raw=0, found=0, error=err
+            )
+            if await state.handle_rpc_exc(exc):
+                return
+        else:
+            chats = list(getattr(res, "chats", []) or [])
+            hit_chat_ids = {
+                peer_chat_id(getattr(msg, "peer_id", None)) for msg in (getattr(res, "messages", []) or [])
+            }
+            found = sum(pool.add_chat(
+                chat,
+                source=SearchSource.GLOBAL_MESSAGE_SEARCH.value,
+                query=item.query,
+                keyword=item.keyword,
+                message_hit=getattr(chat, "id", None) in hit_chat_ids,
+            ) for chat in chats)
+            state.metrics["message_queries_run"] += 1
+            await state.record_keyword(
+                item.query, SearchSource.GLOBAL_MESSAGE_SEARCH.value, status="ok", raw=len(chats), found=found
+            )
         if q_idx < len(targets) - 1:
             await sleep_human(0.8, 1.8, state.rng)
 
@@ -1333,15 +1307,21 @@ async def _stage_resolve_links(
     if not deduped:
         return
 
-    meta_by_key = {(link.kind, link.value.casefold()): (src, query) for src, link, query in deduped}
+    # 网页搜索已经给出直接 t.me 链接，不再抓 t.me 预览页；候选直接进 Telegram RPC 解析。
+    web_source = SearchSource.EXTERNAL_WEB.value
     kept_pairs, skipped = await prescreen_tme_links(
-        [link for _, link, _ in deduped], http_client=http_client
+        [link for src, link, _ in deduped if src != web_source], http_client=http_client
     )
     state.metrics["tme_skipped"] += skipped
+    previews = {(link.kind, link.value.casefold()): data for link, data in kept_pairs}
+    kept = [
+        (src, link, query) for src, link, query in deduped
+        if src == web_source or (link.kind, link.value.casefold()) in previews
+    ]
 
     primary_kw = state.config.keywords[0] if state.config.keywords else ""
-    for idx, (link, pre_tme) in enumerate(kept_pairs):
-        src, query = meta_by_key[(link.kind, link.value.casefold())]
+    for idx, (src, link, query) in enumerate(kept):
+        pre_tme = previews.get((link.kind, link.value.casefold()))
         if state.flood_hit or not state.take_rpc(reserve=state.verify_reserve):
             reason = (
                 "已预留 RPC 给候选验活，暂未解析该外链"
@@ -1384,7 +1364,7 @@ async def _stage_resolve_links(
         except BaseException as exc:  # noqa: BLE001
             if await state.handle_rpc_exc(exc):
                 pool.add_pending_link(link, source=src, query=query, reason="触发限流未完成验证")
-        if idx < len(kept_pairs) - 1 and not state.flood_hit:
+        if idx < len(kept) - 1 and not state.flood_hit:
             await sleep_human(0.5, 1.2, state.rng)
 
 
@@ -1717,6 +1697,7 @@ async def run_free_discussion_search(
     primary_queries = expand_queries(
         config.keywords, regions=regions, languages=config.languages, max_queries=60
     )
+    message_queries = build_message_queries(config.keywords, regions=regions, languages=config.languages)
     primary_set = {q.query.casefold() for q in primary_queries}
     short_queries = [
         q
@@ -1734,6 +1715,7 @@ async def run_free_discussion_search(
 
     if config.shard_mode:
         primary_queries = shard_list(primary_queries, config.account_index, config.account_count)
+        message_queries = shard_list(message_queries, config.account_index, config.account_count)
         short_queries = shard_list(short_queries, config.account_index, config.account_count)
         hashtags = shard_list(hashtags, config.account_index, config.account_count)
         manual_links = shard_list(manual_links, config.account_index, config.account_count)
@@ -1749,7 +1731,8 @@ async def run_free_discussion_search(
         record_query_stat=record_query_stat_fn,
     )
 
-    if config.shard_mode and not primary_queries and not short_queries and not hashtags and not manual_links:
+    web_owner = config.account_index == 0 and int(getattr(task, "attempts", 1) or 1) == 1
+    if config.shard_mode and not any((primary_queries, message_queries, short_queries, hashtags, manual_links)) and not web_owner:
         await report_progress_fn(
             session, task, stage="done", detail="当前分片无待执行查询", scanned=0, found=0, total=0
         )
@@ -1780,7 +1763,7 @@ async def run_free_discussion_search(
             session, task, stage="searching", detail="正在执行免费多源召回", scanned=0, found=0, total=len(primary_queries)
         )
         await _stage_contacts_search(client, pool, state, primary_queries, short_queries)
-        await _stage_global_messages(client, pool, state, primary_queries)
+        await _stage_global_messages(client, pool, state, message_queries)
         await _stage_channel_posts(client, pool, state, hashtags, harvested_links)
         await _stage_story_posts(client, pool, state, hashtags)
         await _stage_joined_groups(
@@ -1799,6 +1782,22 @@ async def run_free_discussion_search(
         )
         await _stage_channel_recommendations(client, pool, state)
         await _stage_harvest_channel_links(client, pool, state, harvested_links, http_client=http_client)
+        if web_owner:
+            settings = get_settings()
+            for result in await search_web_links(
+                config.keywords,
+                enabled=settings.external_search_enabled,
+                provider=settings.external_search_engine_provider,
+                api_key=settings.external_search_engine_api_key,
+                base_url=settings.external_search_engine_base_url,
+                http_client=http_client,
+            ):
+                source = result.source.value
+                harvested_links.extend((source, link, result.query) for link in result.links)
+                await state.record_keyword(
+                    result.query, source, status="error" if result.error else "ok",
+                    raw=result.raw_count, found=len(result.links), error=result.error,
+                )
         await _stage_expand_linked_chats(
             client, pool, state, has_harvested_links=bool(harvested_links)
         )

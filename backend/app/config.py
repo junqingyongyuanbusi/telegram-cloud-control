@@ -9,6 +9,7 @@ import socket
 from functools import lru_cache
 from typing import List
 
+from pydantic import SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -56,6 +57,11 @@ class Settings(BaseSettings):
     # Worker 会持续导出新 token 并把新 URL 写回 Redis，页面刷新二维码即可。
     qr_login_ttl_seconds: int = 180
     qr_poll_interval_seconds: float = 1.5
+
+    external_search_enabled: bool = False
+    external_search_engine_provider: str = ""
+    external_search_engine_base_url: str = ""
+    external_search_engine_api_key: SecretStr = SecretStr("")
 
     # ---------- 租约 / 任务 ----------
     worker_id: str = ""
