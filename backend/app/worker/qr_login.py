@@ -235,7 +235,7 @@ async def _await_password(
                     status=STATUS_PASSWORD_REQUIRED,
                     message=f"两步验证失败：{describe_exception(exc)}，请重试",
                 )
-                if wait:
+                if wait is not None:
                     await asyncio.sleep(wait + 1)
                     continue
         await asyncio.sleep(interval)

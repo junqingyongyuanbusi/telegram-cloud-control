@@ -135,7 +135,7 @@ def _failure(
     elif status is AccountStatus.needs_code:
         account.status = AccountStatus.needs_code
     wait = flood_wait_seconds(exc)
-    if wait:
+    if wait is not None:
         return TaskFailure(f"{prefix}：{describe_exception(exc)}", retryable=True, requeue_after=wait + 1)
     if is_network_error(exc):
         return TaskFailure(

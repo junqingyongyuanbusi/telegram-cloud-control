@@ -16,7 +16,17 @@ from typing import Any, Awaitable, Callable, Optional, Tuple
 from telethon.tl import types as tl_types
 
 from app.db import session_scope
-from app.models import Dialog, DialogChannel, DialogKind, Message, MessageDirection, MessageStatus
+from app.models import (
+    Dialog,
+    DialogChannel,
+    DialogKind,
+    Message,
+    MessageDirection,
+    MessageStatus,
+    TgAccount,
+)
+from app.services.throttle import allow_action, note_flood, record_action
+from app.worker.telethon_account import flood_wait_seconds
 from app.services.reply_rules import bump_hit as bump_reply_hit
 from app.services.reply_rules import cooling_down
 from app.services.reply_rules import load_reply_rules as reply_load_rules
@@ -300,6 +310,7 @@ async def handle_telethon_message(
                     },
                 )
         # 账号自动回复：命中规则就回一句（默认没有规则 = 不回；带冷却，避免连发几条就回几条）
+        reply_account = None
         if row.direction == MessageDirection.incoming:
             try:
                 reply_rules = await _reply_rules(session)
@@ -313,8 +324,16 @@ async def handle_telethon_message(
                     ):
                         client = getattr(message, "client", None)
                         text_out = str(rule.get("reply_text") or "")
-                        if client is not None and text_out:
+                        reply_account = await session.get(TgAccount, account_id)
+                        decision = (
+                            await allow_action(redis, reply_account, task_type="auto_reply", cost=1)
+                            if reply_account is not None
+                            else None
+                        )
+                        if client is not None and text_out and (decision is None or decision.ok):
                             sent = await client.send_message(dialog.tg_chat_id, text_out)
+                            if reply_account is not None:
+                                await record_action(redis, reply_account, cost=1, task_type="auto_reply")
                             # 落库：让自动回复也出现在会话记录里，不然页面上看不到自己回过什么
                             await persist_message(
                                 session,
@@ -342,7 +361,10 @@ async def handle_telethon_message(
                                     "rule": rule.get("name"),
                                 },
                             )
-            except Exception:  # noqa: BLE001 - 自动回复失败不能影响消息入库
+            except Exception as exc:  # noqa: BLE001 - 自动回复失败不能影响消息入库
+                wait = flood_wait_seconds(exc)
+                if wait is not None and reply_account is not None:
+                    await note_flood(reply_account, wait)
                 logger.debug("自动回复处理失败", exc_info=True)
         # 关键词监听：有人聊到规则里的词就记一条事件（与入退群流水同一时间线）
         try:

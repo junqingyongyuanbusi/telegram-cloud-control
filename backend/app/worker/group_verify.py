@@ -34,6 +34,9 @@ import time
 from typing import Any, Optional
 
 from telethon import functions
+from telethon.errors import FloodPremiumWaitError, FloodWaitError
+
+FLOOD_OR_CANCEL = (FloodWaitError, FloodPremiumWaitError, asyncio.CancelledError)
 
 from app.services.verify_runner import verify_runner
 
@@ -114,6 +117,8 @@ class GroupVerifier:
             )
             participant = getattr(part, "participant", None)
             return type(participant).__name__ if participant is not None else "Unknown"
+        except FLOOD_OR_CANCEL:
+            raise
         except BaseException as exc:  # noqa: BLE001
             return type(exc).__name__
 
@@ -126,6 +131,8 @@ class GroupVerifier:
             participant = getattr(part, "participant", None)
             banned = getattr(participant, "banned_rights", None)
             return not bool(getattr(banned, "send_messages", False)) if banned else True
+        except FLOOD_OR_CANCEL:
+            raise
         except BaseException:  # noqa: BLE001
             return False
 
@@ -138,6 +145,8 @@ class GroupVerifier:
         for source in (chat, bot):
             try:
                 messages = list(await self.client.get_messages(source, limit=8))
+            except FLOOD_OR_CANCEL:
+                raise
             except BaseException:  # noqa: BLE001 - 被群拒时读不到，属正常
                 continue
             for message in messages:
@@ -171,10 +180,14 @@ class GroupVerifier:
 
         try:
             bot_entity = await self.client.get_entity("NuoMiBot")
+        except FLOOD_OR_CANCEL:
+            raise
         except BaseException:  # noqa: BLE001
             bot_entity = None
         try:
             peiqi_entity = await self.client.get_entity("PeiQiBot")
+        except FLOOD_OR_CANCEL:
+            raise
         except BaseException:  # noqa: BLE001
             peiqi_entity = None
 
@@ -201,6 +214,8 @@ class GroupVerifier:
                         await self.client.send_message(bot, f"/start {payload}")
                         payload_sent = True
                         logger.info("已用 start payload 触发私聊验证")
+                    except FLOOD_OR_CANCEL:
+                        raise
                     except BaseException as exc:  # noqa: BLE001
                         logger.warning("触发私聊验证失败：%s", exc)
                     await asyncio.sleep(6)
@@ -271,6 +286,8 @@ class GroupVerifier:
                 )
             )
             return str(view.url)
+        except FLOOD_OR_CANCEL:
+            raise
         except BaseException as exc:  # noqa: BLE001
             logger.warning("RequestWebView 失败，退回原链接：%s", exc)
             return url
@@ -283,6 +300,8 @@ class GroupVerifier:
             await asyncio.sleep(5)
             logger.info("已退群重进，重新触发验证")
             return True
+        except FLOOD_OR_CANCEL:
+            raise
         except BaseException as exc:  # noqa: BLE001
             logger.warning("退群重进失败：%s", exc)
             return False

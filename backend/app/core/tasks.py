@@ -13,7 +13,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Iterable, Optional, Sequence
 
-from sqlalchemy import and_, or_, select, update
+from sqlalchemy import and_, exists, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -151,20 +151,41 @@ async def claim_tasks(
 
 
 async def complete_task(
-    session: AsyncSession, task: Task, result: Optional[Any] = None
+    session: AsyncSession,
+    task: Task,
+    result: Optional[Any] = None,
+    *,
+    expected_worker_id: Optional[str] = None,
 ) -> None:
-    task.status = TaskStatus.completed
+    """在任务仍属于预期 Worker 时完成任务，避免旧执行者覆盖新状态。"""
     # 保留执行过程中写入的实时日志（result.logs）：任务跑完清掉的话，
     # 页面上的「这一步做了什么」就永远看不到了——失败排查尤其需要它。
     previous = task.result if isinstance(task.result, dict) else {}
+    completed_result = result
     if isinstance(result, dict) and previous.get("logs"):
-        task.result = {**result, "logs": previous["logs"]}
-    else:
-        task.result = result
+        completed_result = {**result, "logs": previous["logs"]}
+    owner_id = expected_worker_id if expected_worker_id is not None else task.worker_id
+    filters = [Task.id == task.id, Task.status == TaskStatus.running]
+    if owner_id is not None:
+        filters.append(Task.worker_id == owner_id)
+    completed_at = _now()
+    updated = await session.execute(
+        update(Task)
+        .where(*filters)
+        .values(
+            status=TaskStatus.completed,
+            result=completed_result,
+            error="",
+            completed_at=completed_at,
+        )
+        .execution_options(synchronize_session=False)
+    )
+    if int(updated.rowcount or 0) != 1:
+        raise TaskClaimError(f"任务已失去执行权，放弃完成：{task.id}")
+    task.status = TaskStatus.completed
+    task.result = completed_result
     task.error = ""
-    task.completed_at = _now()
-    await session.flush()
-
+    task.completed_at = completed_at
 
 async def fail_task(
     session: AsyncSession,
@@ -173,35 +194,68 @@ async def fail_task(
     *,
     retryable: bool = True,
     requeue_after: Optional[int] = None,
+    count_attempt: bool = True,
+    expected_worker_id: Optional[str] = None,
 ) -> TaskStatus:
-    """记一次失败。可重试且未超上限则回到 pending，否则 failed。"""
-    task.error = (error or "")[:4000]
+    """在任务仍属于预期 Worker 时记录失败或重新排队。"""
+    error_text = (error or "")[:4000]
     # 失败时更要保住实时日志：最后一步卡在哪，全靠它
+    failure_result = task.result
     if isinstance(task.result, dict) and task.result.get("logs"):
-        task.result = {**task.result, "error": task.error}
+        failure_result = {**task.result, "error": error_text}
     elif task.result is None:
-        task.result = {"logs": [], "error": task.error}
-    # 节流拦下只是「现在不能发」，不是一次真的尝试失败：把这次计数还回去。
-    # 否则等额度恢复（可能几小时）的过程中，「等待」就把重试次数耗光了——任务最后会
-    # 顶着一个「失败 5 次」的结论死掉，而它其实一次都没发出去。
-    if "节流拦下" in task.error and task.attempts > 0:
-        task.attempts -= 1
-    # 「等待上一轮」同理：轮次闸门是编排等待，不是一次真的执行失败。
-    if "等待上一轮" in task.error and task.attempts > 0:
-        task.attempts -= 1
-    exhausted = task.attempts >= task.max_attempts
-    if retryable and not exhausted:
-        delay = requeue_after if requeue_after is not None else backoff_seconds(task.attempts)
-        task.status = TaskStatus.pending
-        task.next_run_at = _now() + timedelta(seconds=delay)
-        task.worker_id = None
-        await session.flush()
-        return TaskStatus.pending
+        failure_result = {"logs": [], "error": error_text}
 
-    task.status = TaskStatus.failed
-    task.completed_at = _now()
-    await session.flush()
-    return TaskStatus.failed
+    attempts = int(task.attempts or 0)
+    # 节流拦下 / 轮次等待 / 有进展的限流暂停都不算一次真正失败：把这次计数还回去，
+    # 否则大批量任务多暂停几轮就会在 max_attempts=5 处提前死掉。
+    if (not count_attempt or "节流拦下" in error_text or "等待上一轮" in error_text) and attempts > 0:
+        attempts -= 1
+    exhausted = attempts >= task.max_attempts
+    status = TaskStatus.pending if retryable and not exhausted else TaskStatus.failed
+    now = _now()
+    filters = [Task.id == task.id]
+    if expected_worker_id is not None or task.status == TaskStatus.running:
+        owner_id = expected_worker_id if expected_worker_id is not None else task.worker_id
+        filters.append(Task.status == TaskStatus.running)
+        if owner_id is not None:
+            filters.append(Task.worker_id == owner_id)
+    else:
+        filters.append(Task.status == task.status)
+
+    values: dict[str, Any] = {
+        "status": status,
+        "error": error_text,
+        "result": failure_result,
+        "attempts": attempts,
+        "worker_id": None,
+        "started_at": None,
+    }
+    if status is TaskStatus.pending:
+        delay = requeue_after if requeue_after is not None else backoff_seconds(attempts)
+        values.update(next_run_at=now + timedelta(seconds=delay), completed_at=None)
+    else:
+        values["completed_at"] = now
+
+    updated = await session.execute(
+        update(Task)
+        .where(*filters)
+        .values(**values)
+        .execution_options(synchronize_session=False)
+    )
+    if int(updated.rowcount or 0) != 1:
+        raise TaskClaimError(f"任务已失去执行权，放弃记录失败：{task.id}")
+
+    task.status = status
+    task.error = error_text
+    task.result = failure_result
+    task.attempts = attempts
+    task.worker_id = None
+    task.started_at = None
+    task.completed_at = values["completed_at"]
+    if status is TaskStatus.pending:
+        task.next_run_at = values["next_run_at"]
+    return status
 
 
 async def cancel_task(session: AsyncSession, task: Task) -> None:
@@ -210,8 +264,35 @@ async def cancel_task(session: AsyncSession, task: Task) -> None:
     await session.flush()
 
 
+_PROGRESS_ROW_KEYS = ("sent", "joined", "left", "added", "already", "pending_approval", "verified", "forwarded", "ok")
+_PROGRESS_COUNT_KEYS = ("completed_rounds", "sent", "joined", "left", "added", "already", "pending_approval", "verified")
+
+
+def _made_progress(result: dict) -> bool:
+    """这批目标里有没有一个真做成了（发送/加群/退群/强拉/验证）。"""
+    rows = result.get("results")
+    if isinstance(rows, list):
+        for row in rows:
+            if isinstance(row, dict) and any(row.get(key) for key in _PROGRESS_ROW_KEYS):
+                return True
+    for key in _PROGRESS_COUNT_KEYS:
+        value = result.get(key)
+        if isinstance(value, int) and value > 0:
+            return True
+    return False
+
+
 async def requeue_task(session: AsyncSession, task: Task, *, reset_attempts: bool = True) -> Task:
     """页面上的「重试」。"""
+    previous = dict(task.result or {})
+    if previous and not _made_progress(previous):
+        # 一条都没成功却留下了断点（比如所有目标都失败后的 results 前缀）：
+        # 不清掉的话恢复逻辑会认为「目标全做完了」，重试直接秒失败。
+        for key in [key for key in previous if key.endswith("_checkpoint")]:
+            previous.pop(key, None)
+        previous.pop("results", None)
+        previous.pop("done_targets", None)
+        task.result = previous or None
     task.status = TaskStatus.pending
     task.error = ""
     task.worker_id = None
@@ -314,34 +395,59 @@ __all__ = [
 ]
 
 
-async def requeue_stale_running(session: AsyncSession, *, started_before: datetime) -> int:
-    """回收「卡在执行中」的任务：把开始时间早于某个时刻、却还挂在 running 的任务放回队列。
+async def requeue_stale_running(
+    session: AsyncSession,
+    *,
+    started_before: datetime,
+    inactive_before: Optional[datetime] = None,
+) -> int:
+    """回收失联或长时间没有数据库进展的用户号任务。
 
-    为什么需要：Worker 重启（部署、崩溃）时，正在执行的任务不会被它自己收尾——
-    状态会一直停在 running，页面上看起来就是「执行中」永远不会结束、进度永远是 0。
-    这里按「开始时间早于阈值」把它们找回来：还能重试的回到 pending（重新排队），
-    次数用完了就标失败并写明原因。
-
-    返回回收条数。
+    失联 Worker 的任务按较短的租约失效窗口回收。仍持有有效租约的任务只有在
+    `updated_at` 长时间没有变化时才回收，避免正常长任务因 `started_at` 太早而重复执行。
+    Bot 任务没有 `account_id`，由 API 自己收尾，因此不参与这里的回收。
     """
-    rows = list(
-        (
-            await session.scalars(
-                select(Task).where(Task.status == TaskStatus.running, Task.started_at < started_before)
-            )
-        ).all()
+    now = _now()
+    inactive_before = inactive_before or started_before
+    active_owner = exists(
+        select(Lease.account_id).where(
+            Lease.account_id == Task.account_id,
+            Lease.worker_id == Task.worker_id,
+            Lease.lease_until > now,
+        )
     )
-    for task in rows:
-        if task.attempts >= task.max_attempts:
-            task.status = TaskStatus.failed
-            task.error = "任务在「执行中」被中断（Worker 重启或崩溃），且重试次数已用完"
-            task.completed_at = _now()
-        else:
-            task.status = TaskStatus.pending
-            task.started_at = None
-            task.lease_until = None
-            task.next_run_at = _now()
-            task.error = "任务在「执行中」被中断（Worker 重启），已重新排队"
-    if rows:
-        await session.flush()
-    return len(rows)
+    owner_lost = and_(~active_owner, Task.updated_at < started_before)
+    owner_stalled = and_(active_owner, Task.updated_at < inactive_before)
+    stale = (
+        Task.status == TaskStatus.running,
+        Task.account_id.is_not(None),
+        Task.updated_at < started_before,
+        or_(owner_lost, owner_stalled),
+    )
+
+    failed_result = await session.execute(
+        update(Task)
+        .where(*stale, Task.attempts >= Task.max_attempts)
+        .values(
+            status=TaskStatus.failed,
+            worker_id=None,
+            started_at=None,
+            completed_at=now,
+            error="任务在「执行中」被中断（Worker 失联或长时间无进展），且重试次数已用完",
+        )
+        .execution_options(synchronize_session=False)
+    )
+    pending_result = await session.execute(
+        update(Task)
+        .where(*stale, Task.attempts < Task.max_attempts)
+        .values(
+            status=TaskStatus.pending,
+            worker_id=None,
+            started_at=None,
+            completed_at=None,
+            next_run_at=now,
+            error="任务在「执行中」被中断（Worker 失联或长时间无进展），已重新排队",
+        )
+        .execution_options(synchronize_session=False)
+    )
+    return int(failed_result.rowcount or 0) + int(pending_result.rowcount or 0)

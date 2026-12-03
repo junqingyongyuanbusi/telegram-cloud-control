@@ -10,10 +10,11 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import socket
 import uuid
-from typing import Optional
+from typing import Optional, Sequence
 
-from sqlalchemy import select, update
+from sqlalchemy import or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from aiogram.exceptions import TelegramAPIError
@@ -21,10 +22,13 @@ from aiogram.exceptions import TelegramAPIError
 from app.api.bots import manager
 from app.api.routers import publish_safely, publish_task_safely
 from app.config import settings
+from app.core import events as core_events
 from app.core.audit import write_audit
-from app.core.tasks import claim_tasks, complete_task, enqueue_task, fail_task
+from app.core.tasks import TaskClaimError, claim_tasks, complete_task, enqueue_task, fail_task
 from app.db import SessionFactory
+from app.redis_client import get_redis
 from app.models import (
+    AccountStatus,
     Bot,
     Dialog,
     DialogChannel,
@@ -43,6 +47,8 @@ logger = logging.getLogger(__name__)
 
 #: 启动时把「上一个 API 进程留下、还卡在 running」的 Bot 任务放回队列
 STALE_RUNNING_SECONDS = 300
+#: 仍有 API 心跳但任务没有数据库进展时使用的上限
+INACTIVE_TASK_SECONDS = 1800
 
 #: 轮询里多久顺带回收一次卡住的 Bot 任务
 RECLAIM_INTERVAL_SECONDS = 60.0
@@ -97,7 +103,9 @@ async def _history(session: AsyncSession, dialog_id: uuid.UUID, limit: int) -> l
 
 # ---------------- 三个执行器 ----------------
 
-async def _handle_relay_to_staff(session: AsyncSession, task: Task) -> None:
+async def _handle_relay_to_staff(
+    session: AsyncSession, task: Task, expected_worker_id: str
+) -> None:
     """把一条收到的消息转发到员工群，并记下（员工群消息 → 原消息）的对应关系。"""
     message_id = _uuid_field(task, "message_id")
     dialog_id = _uuid_field(task, "dialog_id")
@@ -159,6 +167,7 @@ async def _handle_relay_to_staff(session: AsyncSession, task: Task) -> None:
             "staff_message_id": sent.message_id,
             "message_id": str(message.id),
         },
+        expected_worker_id=expected_worker_id,
     )
     logger.info(
         "已转发到员工群 task_id=%s staff_chat_id=%s staff_message_id=%s",
@@ -169,7 +178,9 @@ async def _handle_relay_to_staff(session: AsyncSession, task: Task) -> None:
     )
 
 
-async def _handle_bot_reply(session: AsyncSession, task: Task) -> None:
+async def _handle_bot_reply(
+    session: AsyncSession, task: Task, expected_worker_id: str
+) -> None:
     """官方 Bot 按自己的资料自动回复，身份是 Bot。AI 不可用就明确失败，不静默。"""
     dialog_id = _uuid_field(task, "dialog_id")
     dialog = await _load_dialog(session, dialog_id)
@@ -180,9 +191,7 @@ async def _handle_bot_reply(session: AsyncSession, task: Task) -> None:
         text = await ai_service.bot_auto_reply(bot=bot_row, dialog=dialog, history=history)
     except AIUnavailable as exc:
         # 没配模型通道是配置问题，重试多少次都一样
-        await fail_task(session, task, f"AI 不可用，无法自动回复：{exc}", retryable=False)
-        logger.warning("Bot 自动回复跳过（AI 不可用）task_id=%s dialog_id=%s", task.id, dialog.id)
-        return
+        raise TaskPayloadError(f"AI 不可用，无法自动回复：{exc}")
 
     runtime = await manager.ensure_runtime(bot_row)
     if runtime is None:
@@ -212,7 +221,10 @@ async def _handle_bot_reply(session: AsyncSession, task: Task) -> None:
         detail={"message_id": str(message.id), "model": settings.ai_model, "preview": text[:80]},
     )
     await complete_task(
-        session, task, result={"message_id": str(message.id), "tg_message_id": sent.message_id}
+        session,
+        task,
+        result={"message_id": str(message.id), "tg_message_id": sent.message_id},
+        expected_worker_id=expected_worker_id,
     )
     await publish_safely(dialog, message)
     logger.info(
@@ -223,7 +235,9 @@ async def _handle_bot_reply(session: AsyncSession, task: Task) -> None:
     )
 
 
-async def _handle_reply_to_origin(session: AsyncSession, task: Task) -> None:
+async def _handle_reply_to_origin(
+    session: AsyncSession, task: Task, expected_worker_id: str
+) -> None:
     """员工在员工群里回复那条转发：Bot 会话直接发回原会话；用户号会话写成待发送任务。"""
     dialog_id = _uuid_field(task, "dialog_id")
     dialog = await _load_dialog(session, dialog_id)
@@ -260,7 +274,10 @@ async def _handle_reply_to_origin(session: AsyncSession, task: Task) -> None:
             detail={"message_id": str(message.id), "staff_message_id": (task.payload or {}).get("staff_message_id")},
         )
         await complete_task(
-            session, task, result={"message_id": str(message.id), "tg_message_id": sent.message_id}
+            session,
+            task,
+            result={"message_id": str(message.id), "tg_message_id": sent.message_id},
+            expected_worker_id=expected_worker_id,
         )
         await publish_safely(dialog, message)
         return
@@ -273,13 +290,15 @@ async def _handle_reply_to_origin(session: AsyncSession, task: Task) -> None:
         raise TaskPayloadError("会话对应的账号已被删除")
     if not relay.account_can_send(account):
         label = getattr(account.status, "value", account.status)
-        await fail_task(
-            session,
-            task,
-            f"账号 {account.phone_masked} 当前状态「{label}」，不能发送，等号恢复后在任务中心重试",
-            retryable=False,
+        if str(label) == AccountStatus.limited.value:
+            remaining = _flood_remaining_seconds(account)
+            raise _AccountThrottled(
+                f"账号 {account.phone_masked} 临时受限，约 {remaining} 秒后自动重试",
+                requeue_after=remaining,
+            )
+        raise TaskPayloadError(
+            f"账号 {account.phone_masked} 当前状态「{label}」，不能发送，等号恢复后在任务中心重试"
         )
-        return
 
     message = Message(
         dialog_id=dialog.id,
@@ -316,7 +335,10 @@ async def _handle_reply_to_origin(session: AsyncSession, task: Task) -> None:
         },
     )
     await complete_task(
-        session, task, result={"message_id": str(message.id), "send_task_id": str(send_task.id)}
+        session,
+        task,
+        result={"message_id": str(message.id), "send_task_id": str(send_task.id)},
+        expected_worker_id=expected_worker_id,
     )
     await publish_safely(dialog, message)
     logger.info(
@@ -327,7 +349,43 @@ async def _handle_reply_to_origin(session: AsyncSession, task: Task) -> None:
     )
 
 
-async def _handle_bot_broadcast(session: AsyncSession, task: Task) -> None:
+def _flood_remaining_seconds(account: TgAccount) -> int:
+    """账号冷却还剩多少秒；没有冷却就按最短重试间隔算。"""
+    from datetime import datetime, timezone
+
+    until = getattr(account, "flood_until", None)
+    if until is None:
+        return 30
+    if until.tzinfo is None:
+        until = until.replace(tzinfo=timezone.utc)
+    remaining = int((until - datetime.now(tz=timezone.utc)).total_seconds())
+    return max(5, remaining)
+
+
+class _AccountThrottled(TaskPayloadError):
+    """号临时受限：退回队列等冷却，而不是直接判失败。"""
+
+    def __init__(self, message: str, *, requeue_after: int) -> None:
+        super().__init__(message)
+        self.retryable = True
+        self.requeue_after = requeue_after
+
+
+class _BotBroadcastFailed(TaskPayloadError):
+    """全部目标失败。带上逐目标明细，_run_one 回滚后仍能把它写回 task.result。"""
+
+    def __init__(
+        self, message: str, *, result: dict, requeue_after: Optional[float] = None
+    ) -> None:
+        super().__init__(message)
+        self.result = result
+        self.retryable = True
+        self.requeue_after = requeue_after
+
+
+async def _handle_bot_broadcast(
+    session: AsyncSession, task: Task, expected_worker_id: str
+) -> None:
     """Bot 群发/转发：用 Bot 把消息发到指定群。
 
     两种用法（payload）：
@@ -359,6 +417,7 @@ async def _handle_bot_broadcast(session: AsyncSession, task: Task) -> None:
 
     sent = failed = 0
     results: list[dict] = []
+    retry_after: Optional[float] = None
     for target in targets:
         try:
             if forward_chat_id is not None and forward_message_id is not None:
@@ -373,13 +432,25 @@ async def _handle_bot_broadcast(session: AsyncSession, task: Task) -> None:
                 via = "text"
             sent += 1
             results.append({"target": target, "ok": True, "via": via})
-        except BaseException as exc:  # noqa: BLE001 - 单个群失败继续下一个
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - 单个群失败继续下一个
             failed += 1
             results.append({"target": target, "ok": False, "error": f"{type(exc).__name__}: {str(exc)[:120]}"})
+            # 被限速后继续打剩下的目标只会把冷却拉长，记下秒数直接收工。
+            wait = getattr(exc, "retry_after", None)
+            if wait:
+                retry_after = float(wait)
+                break
 
-    task.result = {"sent": sent, "failed": failed, "total": len(targets), "results": results[:50]}
+    result = {"sent": sent, "failed": failed, "total": len(targets), "results": results[:50]}
+    task.result = result
     if sent == 0 and failed:
-        raise TaskPayloadError(f"Bot 群发全部失败，首错：{results[0].get('error')}")
+        raise _BotBroadcastFailed(
+            f"Bot 群发全部失败，首错：{results[0].get('error')}",
+            result=result,
+            requeue_after=retry_after,
+        )
 
 
 _HANDLERS = {
@@ -390,31 +461,40 @@ _HANDLERS = {
 }
 
 
-async def handle_task(session: AsyncSession, task: Task) -> None:
+async def handle_task(session: AsyncSession, task: Task, expected_worker_id: str) -> None:
     """按类型分派。抛出的异常由 _run_one 统一记失败。"""
     task_type = task.type.value if hasattr(task.type, "value") else str(task.type)
     handler = _HANDLERS.get(task_type)
     if handler is None:
-        await fail_task(session, task, f"API 不支持这个 Bot 任务类型：{task_type}", retryable=False)
-        return
-    await handler(session, task)
+        raise TaskPayloadError(f"API 不支持这个 Bot 任务类型：{task_type}")
+    await handler(session, task, expected_worker_id)
 
-
-async def _requeue_cancelled(*, task_id: uuid.UUID, task_type: str) -> None:
-    """关停时把没做完的任务放回 pending（用全新会话，避免用到已被取消的事务）。"""
+async def _requeue_cancelled(*, task_id: uuid.UUID, task_type: str, expected_worker_id: str) -> None:
+    """关停时原子地放回当前 API Worker 仍持有的任务。"""
     from datetime import datetime, timedelta, timezone
 
     try:
         async with SessionFactory() as fresh_session:
-            row = await fresh_session.scalar(select(Task).where(Task.id == task_id))
-            if row is None or row.status != TaskStatus.running:
-                return
-            row.status = TaskStatus.pending
-            row.worker_id = None
-            row.error = "API 进程关停，任务已放回队列"
-            row.next_run_at = datetime.now(tz=timezone.utc) + timedelta(seconds=5)
+            next_run_at = datetime.now(tz=timezone.utc) + timedelta(seconds=5)
+            result = await fresh_session.execute(
+                update(Task)
+                .where(
+                    Task.id == task_id,
+                    Task.status == TaskStatus.running,
+                    Task.worker_id == expected_worker_id,
+                )
+                .values(
+                    status=TaskStatus.pending,
+                    worker_id=None,
+                    started_at=None,
+                    error="API 进程关停，任务已放回队列",
+                    next_run_at=next_run_at,
+                )
+                .execution_options(synchronize_session=False)
+            )
             await fresh_session.commit()
-        logger.warning("API 关停，任务已放回队列 task_id=%s type=%s", task_id, task_type)
+        if result.rowcount:
+            logger.warning("API 关停，任务已放回队列 task_id=%s type=%s", task_id, task_type)
     except Exception:  # noqa: BLE001 - 关停路径尽力而为，放不回去还有 reclaim 兜底
         logger.warning("关停时放回任务失败 task_id=%s（下次启动 reclaim 会处理）", task_id, exc_info=True)
 
@@ -425,15 +505,28 @@ async def _run_one(session: AsyncSession, task: Task, claimer_id: str) -> None:
     bot_id = task.bot_id
     task_type = task.type.value if hasattr(task.type, "value") else str(task.type)
     try:
-        await handle_task(session, task)
+        await handle_task(session, task, claimer_id)
+        if task.status == TaskStatus.running:
+            await complete_task(
+                session,
+                task,
+                result=task.result,
+                expected_worker_id=claimer_id,
+            )
         await session.commit()
         await publish_task_safely({"task_id": str(task_id), "type": task_type, "ok": True, "detail": ""})
     except asyncio.CancelledError:
         # 进程要退出了（部署滚动 / kill）：这一条已经认领但还没做完，
         # 用一个新的会话把它放回队列 —— 重新发一次消息，好过让这条转发彻底丢掉。
         await session.rollback()
-        await _requeue_cancelled(task_id=task_id, task_type=task_type)
+        await _requeue_cancelled(
+            task_id=task_id, task_type=task_type, expected_worker_id=claimer_id
+        )
         raise
+    except TaskClaimError as exc:
+        await session.rollback()
+        logger.warning("Bot 任务已失去执行权，放弃旧收尾 task_id=%s：%s", task_id, exc)
+        return
     except Exception as exc:  # noqa: BLE001 - 单条任务失败不能拖垮轮询
         await session.rollback()
         detail = (
@@ -446,7 +539,18 @@ async def _run_one(session: AsyncSession, task: Task, claimer_id: str) -> None:
         if fresh is None:
             logger.error("任务行已消失，无法记录失败 task_id=%s", task_id)
             return
-        await fail_task(session, fresh, detail, retryable=retryable)
+        # 回滚会把没提交的 task.result 丢掉；群发失败明细要重新挂回去再记失败。
+        kept_result = getattr(exc, "result", None)
+        if isinstance(kept_result, dict):
+            fresh.result = kept_result
+        await fail_task(
+            session,
+            fresh,
+            detail,
+            retryable=retryable,
+            requeue_after=getattr(exc, "requeue_after", None) or getattr(exc, "retry_after", None),
+            expected_worker_id=claimer_id,
+        )
         await session.commit()
         logger.error(
             "Bot 任务失败 task_id=%s type=%s retryable=%s：%s",
@@ -461,27 +565,93 @@ async def _run_one(session: AsyncSession, task: Task, claimer_id: str) -> None:
         )
 
 
-async def reclaim_stale_api_tasks(session: AsyncSession, *, older_than_seconds: int = STALE_RUNNING_SECONDS) -> int:
-    """把上一个 API 进程留下的 running Bot 任务放回队列（进程被 kill 时来不及收尾）。"""
+async def reclaim_stale_api_tasks(
+    session: AsyncSession,
+    *,
+    older_than_seconds: int = STALE_RUNNING_SECONDS,
+    active_worker_ids: Sequence[str] = (),
+) -> int:
+    """只回收超时且没有存活 API 心跳的 Bot 任务。"""
     from datetime import datetime, timedelta, timezone
 
-    cutoff = datetime.now(tz=timezone.utc) - timedelta(seconds=older_than_seconds)
+    now = datetime.now(tz=timezone.utc)
+    dead_cutoff = now - timedelta(seconds=older_than_seconds)
+    inactive_cutoff = now - timedelta(seconds=INACTIVE_TASK_SECONDS)
+    conditions = [
+        Task.status == TaskStatus.running,
+        Task.bot_id.is_not(None),
+        Task.account_id.is_(None),
+        Task.worker_id.like("api-%"),
+        Task.updated_at < dead_cutoff,
+    ]
+    if not active_worker_ids:
+        logger.warning("没有已确认存活的 API Worker，本轮跳过 Bot 任务回收")
+        return 0
+    conditions.append(
+        or_(
+            Task.worker_id.not_in(list(active_worker_ids)),
+            Task.updated_at < inactive_cutoff,
+        )
+    )
     result = await session.execute(
         update(Task)
-        .where(
-            Task.status == TaskStatus.running,
-            Task.bot_id.is_not(None),
-            Task.account_id.is_(None),
-            Task.worker_id.like("api-%"),
-            (Task.started_at.is_(None)) | (Task.started_at < cutoff),
+        .where(*conditions)
+        .values(
+            status=TaskStatus.pending,
+            worker_id=None,
+            started_at=None,
+            next_run_at=now,
         )
-        .values(status=TaskStatus.pending, worker_id=None, next_run_at=datetime.now(tz=timezone.utc))
+        .execution_options(synchronize_session=False)
     )
     await session.commit()
     count = int(result.rowcount or 0)
     if count:
-        logger.warning("已把 %s 条卡住的 Bot 任务放回队列", count)
+        logger.warning("已把 %s 条失联 API 的 Bot 任务放回队列", count)
     return count
+async def _api_heartbeat_loop(claimer_id: str) -> None:
+    """独立续租 API Worker 心跳，避免长任务执行期间心跳过期。"""
+    while True:
+        try:
+            await core_events.set_worker_heartbeat(
+                get_redis(), claimer_id, {"component": "api"}, ttl=60
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 - 心跳失败时由回收逻辑停止保护性动作
+            logger.warning("API Worker 心跳续租失败 claimer=%s", claimer_id, exc_info=True)
+        await asyncio.sleep(20)
+
+
+async def _refresh_api_heartbeats(claimer_id: str) -> Optional[set[str]]:
+    """刷新本 API 心跳并返回仍存活的 API Worker，Redis 异常时跳过回收。"""
+    try:
+        redis = get_redis()
+        await core_events.set_worker_heartbeat(redis, claimer_id, {"component": "api"}, ttl=60)
+        heartbeats = await core_events.worker_heartbeats(redis)
+    except Exception:  # noqa: BLE001 - 心跳不可用时不能误回收活任务
+        logger.warning("API Worker 心跳不可用，本轮跳过 Bot 任务回收", exc_info=True)
+        return None
+    active_worker_ids = {
+        str(item["worker_id"])
+        for item in heartbeats
+        if str(item.get("worker_id") or "").startswith("api-")
+    }
+    if claimer_id not in active_worker_ids:
+        logger.warning("本 API Worker 心跳未被 Redis 确认，本轮跳过 Bot 任务回收")
+        return None
+    return active_worker_ids
+
+
+
+
+async def _cancel_task(task: "asyncio.Task[None]") -> None:
+    """取消并等协程退出；取消期间的异常不再往上冒。"""
+    task.cancel()
+    try:
+        await task
+    except BaseException:  # noqa: BLE001 - 关停路径，心跳异常无需上报
+        pass
 
 
 async def poll_loop() -> None:
@@ -491,18 +661,26 @@ async def poll_loop() -> None:
     只在启动时回收不够 —— 进程如果很快重启（滚动发布），上次留下的任务
     因为没到 STALE_RUNNING_SECONDS 不会被回收，就会一直挂着。
     """
-    claimer_id = f"api-{os.getpid()}"
+    claimer_id = f"api-{socket.gethostname()}-{os.getpid()}"
     interval = max(0.2, float(settings.bot_task_poll_interval))
     logger.info("Bot 任务轮询启动 claimer=%s interval=%ss", claimer_id, interval)
+    heartbeat_task = asyncio.create_task(
+        _api_heartbeat_loop(claimer_id), name="api-worker-heartbeat"
+    )
     next_reclaim_at = 0.0  # 0 = 立刻先回收一次
     while True:
         try:
+            active_api_worker_ids = await _refresh_api_heartbeats(claimer_id)
             task_ids: list[tuple[uuid.UUID, str]] = []
             async with SessionFactory() as session:
                 now = asyncio.get_running_loop().time()
                 if now >= next_reclaim_at:
                     next_reclaim_at = now + RECLAIM_INTERVAL_SECONDS
-                    await reclaim_stale_api_tasks(session)
+                    if active_api_worker_ids is not None:
+                        await reclaim_stale_api_tasks(
+                            session,
+                            active_worker_ids=active_api_worker_ids,
+                        )
                 claimed = await claim_tasks(session, claimer_id=claimer_id, kind="bot")
                 # 先把 id 取出来：回滚会让 ORM 对象过期，后面不能再用这些对象
                 task_ids = [
@@ -520,11 +698,16 @@ async def poll_loop() -> None:
                 except asyncio.CancelledError:
                     # 关停：本条任务（_run_one 已尽力放回）和本批还没轮到的都放回 pending，
                     # 否则它们要等 reclaim（默认 5 分钟）才被重新捡起来。
-                    await _requeue_cancelled(task_id=task_id, task_type=task_type)
+                    await _requeue_cancelled(
+                        task_id=task_id, task_type=task_type, expected_worker_id=claimer_id
+                    )
                     for rest_id, rest_type in task_ids[index + 1 :]:
-                        await _requeue_cancelled(task_id=rest_id, task_type=rest_type)
+                        await _requeue_cancelled(
+                            task_id=rest_id, task_type=rest_type, expected_worker_id=claimer_id
+                        )
                     raise
         except asyncio.CancelledError:
+            await _cancel_task(heartbeat_task)
             logger.info("Bot 任务轮询收到停止信号，退出")
             raise
         except Exception:  # noqa: BLE001 - 数据库抖动也要继续轮询
@@ -532,6 +715,9 @@ async def poll_loop() -> None:
         try:
             await asyncio.sleep(interval)
         except asyncio.CancelledError:
+            # 在 sleep 里被取消时也要收掉心跳，不然关停后还留着一条协程。
+            await _cancel_task(heartbeat_task)
+            logger.info("Bot 任务轮询收到停止信号，退出")
             raise
 
 

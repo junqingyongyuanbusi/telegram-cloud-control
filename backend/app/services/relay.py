@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from datetime import datetime, timezone
 from typing import Optional, Sequence, Tuple
 
 from sqlalchemy import or_, select
@@ -166,7 +167,17 @@ def account_can_send(account: Optional[TgAccount]) -> bool:
     if account is None:
         return False
     status = account.status.value if hasattr(account.status, "value") else str(account.status)
-    return status == AccountStatus.healthy.value
+    if status == AccountStatus.healthy.value:
+        return True
+    if status == AccountStatus.limited.value:
+        # 冷却已过但恢复协程还没扫到：等它恢复，不能把任务按永久失败处理。
+        until = account.flood_until
+        if until is None:
+            return True
+        if until.tzinfo is None:
+            until = until.replace(tzinfo=timezone.utc)
+        return until <= datetime.now(tz=timezone.utc)
+    return False
 
 
 async def context_for_message(

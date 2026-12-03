@@ -181,7 +181,8 @@ class OfficialTasksMixin:
             app_config = await client(functions.help.GetAppConfigRequest(hash=0))
         except Exception as exc:  # noqa: BLE001
             wait = flood_wait_seconds(exc)
-            if wait:
+            if wait is not None:
+                await self._apply_status(session, account, exc)
                 raise TaskFailure(
                     f"读取官方参数被限流，{wait} 秒后重试：{describe_exception(exc)}",
                     retryable=True,

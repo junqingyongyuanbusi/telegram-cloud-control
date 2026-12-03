@@ -13,11 +13,14 @@ from __future__ import annotations
 import asyncio
 import pathlib
 import uuid
+from datetime import datetime, timezone
+from math import ceil
 from typing import Any, Optional
 
 from telethon import functions, utils
 from telethon.errors import (
     ChatAdminRequiredError,
+    FloodWaitError,
     InviteHashExpiredError,
     InviteHashInvalidError,
     UserAlreadyParticipantError,
@@ -71,7 +74,7 @@ from app.services import feishu_bitable
 from app.services.inbound import publish_message, upsert_dialog
 from app.services.throttle import action_cost, allow_action, note_flood, record_action
 from app.worker.handlers import MessageData, persist_message
-from app.worker.entities import resolve_can_send, resolve_chat_entity, resolve_entity
+from app.worker.entities import FLOOD_ERRORS, resolve_can_send, resolve_chat_entity, resolve_entity
 from app.worker.group_verify import GroupVerifier
 from app.worker.humanize import (
     naturalize,
@@ -122,6 +125,38 @@ def _username_from_target(raw: str) -> str:
     return value if value and not value.startswith("+") else ""
 
 
+def _extract_flood_wait(exc: BaseException) -> Optional[tuple[BaseException, int]]:
+    """沿 TaskFailure.__cause__ 链取出原始限流异常与等待秒数。"""
+    cause: Optional[BaseException] = exc
+    seen: set[int] = set()
+    while cause is not None and id(cause) not in seen:
+        seen.add(id(cause))
+        wait = flood_wait_seconds(cause)
+        if wait is not None:
+            return cause, wait
+        cause = cause.__cause__ if isinstance(cause, TaskFailure) else None
+    return None
+
+
+def _restore_prefix_checkpoint(
+    previous: dict[str, Any],
+    flag_key: str,
+    targets: list[str],
+    *,
+    target_key: str = "target",
+    legacy_count_key: str = "",
+) -> list[dict]:
+    """恢复逐目标顺序执行的断点，拒绝前缀不匹配或无完整断点的旧任务。"""
+    if previous.get(flag_key):
+        results = list(previous.get("results") or [])
+        if [row.get(target_key) for row in results] != targets[: len(results)]:
+            raise TaskFailure("执行断点与目标列表不一致，已停止以免重复发送", retryable=False)
+        return results
+    if legacy_count_key and previous.get(legacy_count_key):
+        raise TaskFailure("旧版记录没有完整断点，已停止以免重复发送", retryable=False)
+    return []
+
+
 class CampaignTasksMixin:
     """批量私信 / 群发 / 素材群发 / 加群 / 退群 / 强拉 / 吵群 / 拟人发言。
 
@@ -156,6 +191,78 @@ class CampaignTasksMixin:
         if map_exception_to_status(exc) is None:
             return
         await self._apply_status(session, account, exc)
+
+    async def _pause_for_flood(
+        self,
+        session: Any,
+        task: Task,
+        account: TgAccount,
+        exc: BaseException,
+        *,
+        action_label: str,
+        checkpoint: Optional[dict[str, Any]] = None,
+        progress_made: bool = False,
+        count_attempt: Optional[bool] = None,
+    ) -> TaskFailure:
+        """吃到 Telegram FloodWait 时统一收口：标 limited + 记冷却 + 落断点 + 挂起重试。"""
+        extracted = _extract_flood_wait(exc)
+        assert extracted is not None
+        cause, wait = extracted
+        await self._apply_status(session, account, cause)
+        await note_flood(account, wait)
+        delay = max(1, ceil((account.flood_until - datetime.now(timezone.utc)).total_seconds()))
+        detail = f"Telegram 限流，已暂停{action_label}；冷却 {delay} 秒后可继续"
+        previous = dict(task.result or {})
+        logs = list(previous.get("logs") or [])
+        logs.append({
+            "at": datetime.now(timezone.utc).isoformat(),
+            "stage": "flood_wait",
+            "detail": detail,
+        })
+        task.result = {
+            **previous,
+            **(checkpoint or {}),
+            "stage": "flood_wait",
+            "detail": detail,
+            "flood_until": account.flood_until.isoformat(),
+            "logs": logs[-50:],
+        }
+        return TaskFailure(
+            detail,
+            retryable=True,
+            requeue_after=delay,
+            count_attempt=not progress_made if count_attempt is None else count_attempt,
+        )
+
+    async def _halt_if_blocked(self, session: Any, task: Task, account: TgAccount) -> None:
+        """逐目标循环的下一轮先看号还能不能用：冻结/失效就停手，限流就等冷却。
+
+        单目标失败里遇到 PeerFlood / 冻结会就地写回账号状态；继续把剩余目标打完
+        只会白撞一连串必败请求，还会把「号被冻结」淹没在几十条目标错误里。
+        """
+        status_value = _status_value(account.status)
+        if status_value == AccountStatus.frozen.value:
+            raise TaskFailure("该号已被 Telegram 冻结，剩余目标未执行（换号后重试）", retryable=False)
+        if status_value == AccountStatus.dead.value:
+            raise TaskFailure("该号已失效，剩余目标未执行", retryable=False)
+        if status_value != AccountStatus.limited.value:
+            return
+        now = datetime.now(timezone.utc)
+        until = account.flood_until
+        if until is not None and until.tzinfo is None:
+            until = until.replace(tzinfo=timezone.utc)
+        if until is not None and until <= now:
+            # 冷却已经过去，恢复协程还没扫到：就地恢复，别把剩下的目标按「仍在限流」再推一轮。
+            account.status = AccountStatus.healthy
+            account.status_reason = ""
+            return
+        delay = max(5, ceil((until - now).total_seconds())) if until is not None else 60
+        await self._report_progress(
+            session, task, stage="throttled",
+            detail=f"账号被限流，{delay} 秒后继续剩余目标",
+            flood_until=account.flood_until.isoformat() if account.flood_until else "",
+        )
+        raise TaskFailure(f"账号被限流，{delay} 秒后继续剩余目标", retryable=True, requeue_after=delay)
 
     async def _throttle_gate(
         self,
@@ -247,6 +354,13 @@ class CampaignTasksMixin:
         except ValueError as exc:
             raise TaskFailure(f"找不到目标群：{raw}", retryable=False) from exc
         except Exception as exc:  # noqa: BLE001
+            wait = flood_wait_seconds(exc)
+            if wait is not None:
+                raise TaskFailure(
+                    f"目标群解析被限流（{raw}），{wait} 秒后重试",
+                    retryable=True,
+                    requeue_after=max(1, wait) + 1,
+                ) from exc
             network = is_network_error(exc)
             raise TaskFailure(
                 f"目标群打不开（{raw}）：{describe_exception(exc)}", retryable=network
@@ -263,8 +377,8 @@ class CampaignTasksMixin:
             await client(functions.contacts.ResolveUsernameRequest(username=name))
             return "ok"
         except BaseException as exc:  # noqa: BLE001 - opentele 之外的异常都在这里收口
-            if flood_wait_seconds(exc):
-                return "flood"
+            if flood_wait_seconds(exc) is not None:
+                raise
             name_of_exc = type(exc).__name__
             if "Frozen" in name_of_exc or "Restricted" in name_of_exc:
                 return "frozen"
@@ -286,7 +400,13 @@ class CampaignTasksMixin:
         try:
             return await client.get_entity(value)
         except ValueError as exc:
-            reason = await self._why_unresolvable(client, value)
+            try:
+                reason = await self._why_unresolvable(client, value)
+            except FLOOD_ERRORS as flood:
+                raise TaskFailure(
+                    f"解析成员被限流（{value}），稍后重试", retryable=True,
+                    requeue_after=max(1, flood_wait_seconds(flood) or 0) + 1,
+                ) from flood
             if reason == "ok":
                 # ResolveUsername 能查到，说明只是这个号解析缓存/权限的偶发问题
                 raise TaskFailure(f"暂时解析不到成员 {value}，稍后重试", retryable=True) from exc
@@ -298,8 +418,6 @@ class CampaignTasksMixin:
                     "（冻结期间不能联系他人，需要找 @SpamBot 申诉解冻）",
                     retryable=False,
                 ) from exc
-            if reason == "flood":
-                raise TaskFailure(f"解析成员被限流（{value}），稍后重试", retryable=True, requeue_after=60) from exc
             if reason == "not_found":
                 raise TaskFailure(
                     f"目标不存在或搜不到：{value}（用户名拼错、已注销，或对方隐私设置不允许被搜索）",
@@ -307,6 +425,12 @@ class CampaignTasksMixin:
                 ) from exc
             raise TaskFailure(f"找不到成员：{value}", retryable=False) from exc
         except Exception as exc:  # noqa: BLE001
+            wait = flood_wait_seconds(exc)
+            if wait is not None:
+                raise TaskFailure(
+                    f"解析成员被限流（{value}），稍后重试", retryable=True,
+                    requeue_after=max(1, wait) + 1,
+                ) from exc
             raise TaskFailure(
                 f"成员打不开（{value}）：{describe_exception(exc)}", retryable=is_network_error(exc)
             ) from exc
@@ -330,7 +454,9 @@ class CampaignTasksMixin:
             return
         try:
             outcome = await GroupVerifier(client).handle(chat, timeout=timeout)
-        except BaseException:  # noqa: BLE001 - 验证器故障按「未触发验证」处理
+        except (*FLOOD_ERRORS, asyncio.CancelledError):
+            raise
+        except Exception:  # noqa: BLE001 - 验证器故障按「未触发验证」处理
             return
         if outcome.get("attempted") and not outcome.get("passed"):
             raise TaskFailure("入群验证未通过，已跳过发送", retryable=False)
@@ -359,23 +485,21 @@ class CampaignTasksMixin:
             if not already:
                 await self._throttle_record(account, task)
                 await self._remember_joined_chat(session, account, client, chat, raw)
-                await self._verify_after_join(client, chat, auto_verify=auto_verify, timeout=verify_timeout)
+            # 已在群里也要过验证：上次可能刚加完群、没走完验证就被限流挂起，
+            # 恢复后 Telegram 只会回「已在群里」，不能据此认定验证已经做过。
+            await self._verify_after_join(client, chat, auto_verify=auto_verify, timeout=verify_timeout)
             return chat, not already
 
         entity = await self._resolve_send_target(session, task, account, client, raw)
         public_name = raw.strip().startswith("@") or "t.me/" in raw
         if ensure_membership and public_name and isinstance(entity, tl_types.Channel):
-            try:
-                chat, _via, already = await self._join_target_for_pipeline(client, raw)
-            except TaskFailure:
-                # @username 是用户账号或解析不到群：这是私信目标，按原样发
-                return entity, False
+            chat, _via, already = await self._join_target_for_pipeline(client, raw)
             if chat is None:
                 chat = entity
             if not already:
                 await self._throttle_record(account, task)
                 await self._remember_joined_chat(session, account, client, chat, raw)
-                await self._verify_after_join(client, chat, auto_verify=auto_verify, timeout=verify_timeout)
+            await self._verify_after_join(client, chat, auto_verify=auto_verify, timeout=verify_timeout)
             return chat, not already
         return entity, False
 
@@ -597,28 +721,54 @@ class CampaignTasksMixin:
         min_interval = self._interval_of(payload, "min_interval", 3.0)
         max_interval = self._interval_of(payload, "max_interval", 8.0)
 
-        sent = failed = 0
-        failures: list[dict] = []
-        for index, raw in enumerate(targets):
+        results = _restore_prefix_checkpoint(
+            dict(task.result or {}), "bulk_pm_checkpoint", targets, legacy_count_key="sent"
+        )
+        start_index = len(results)
+        sent = sum(1 for row in results if row.get("sent"))
+        failures = [row for row in results if not row.get("sent")]
+        failed = len(failures)
+        for index in range(start_index, len(targets)):
+            await self._halt_if_blocked(session, task, account)
+            raw = targets[index]
             try:
                 entity = await self._resolve_member_entity(client, raw, session=session, account=account)
                 await self._campaign_send_one(
                     session, task, account, client, entity, text, material=material
                 )
                 sent += 1
-                await self._report_progress(
-                    session, task, stage="sending",
-                    detail=f"已发 {sent}/{len(targets)}：{raw}",
-                    sent=sent, total=len(targets),
-                )
-            except TaskFailure as exc:
+                results.append({"target": raw, "sent": True})
+            except Exception as exc:  # noqa: BLE001 - 限流整任务暂停，其它单目标失败继续
+                if _extract_flood_wait(exc) is not None:
+                    raise await self._pause_for_flood(
+                        session,
+                        task,
+                        account,
+                        exc,
+                        action_label="批量私信",
+                        checkpoint={
+                            "bulk_pm_checkpoint": True,
+                            "sent": sent,
+                            "failed": failed,
+                            "total": len(targets),
+                            "results": list(results),
+                        },
+                        progress_made=index > start_index,
+                    ) from exc
                 failed += 1
-                failures.append({"target": raw, "error": exc.error})
-            except Exception as exc:  # noqa: BLE001 - 单个目标失败不中断整批
-                failed += 1
-                failures.append({"target": raw, "error": describe_exception(exc)})
+                error = exc.error if isinstance(exc, TaskFailure) else describe_exception(exc)
+                row = {"target": raw, "sent": False, "error": error}
+                failures.append(row)
+                results.append(row)
                 # 号本身出问题（PeerFlood / 冻结）就地写回状态，别让界面继续显示「正常」
-                await self._note_account_status(session, account, exc)
+                if not isinstance(exc, TaskFailure):
+                    await self._note_account_status(session, account, exc)
+            await self._report_progress(
+                session, task, stage="sending",
+                detail=f"已发 {sent}/{len(targets)}：{raw}",
+                sent=sent, failed=failed, total=len(targets), flood_until="",
+                bulk_pm_checkpoint=True, results=list(results),
+            )
             if index < len(targets) - 1:
                 await sleep_human(min_interval, max_interval, rng)
 
@@ -639,13 +789,19 @@ class CampaignTasksMixin:
         await self._gate_send_window(task, payload)
         await self._gate_daily_quota(session, task, account, payload)
         client = self._client(account.id)
-        entity = await self._resolve_group_entity(session, task, payload, client)
         rng = self._campaign_rng(task, payload)
         text = self._campaign_text(payload, rng)
         material = await self._payload_material(session, payload)
         try:
+            entity = await self._resolve_group_entity(session, task, payload, client)
             await self._campaign_send_one(session, task, account, client, entity, text, material=material)
         except Exception as exc:  # noqa: BLE001
+            if _extract_flood_wait(exc) is not None:
+                raise await self._pause_for_flood(
+                    session, task, account, exc, action_label="群发"
+                ) from exc
+            if isinstance(exc, TaskFailure):
+                raise
             await self._apply_status(session, account, exc)
             raise self._failure(exc, "群发失败") from exc
         return {"tg_chat_id": getattr(entity, "id", None)}
@@ -682,12 +838,16 @@ class CampaignTasksMixin:
         min_interval = self._interval_of(payload, "min_interval", 3.0)
         max_interval = self._interval_of(payload, "max_interval", 8.0)
         caption = naturalize(material.text, rng) if (material.text and payload.get("naturalize")) else (material.text or "")
-        sent = failed = 0
-        failures: list[dict] = []
-        # 每个目标一条结果（含消息直链），批次进度展开就能看到逐目标链接
-        results: list[dict] = []
-        # 逐个目标「解析 / 补群 → 发送」：单个目标打不开不再连坐整条任务
-        for index, raw in enumerate(raw_targets):
+        results = _restore_prefix_checkpoint(
+            dict(task.result or {}), "material_send_checkpoint", raw_targets, legacy_count_key="sent"
+        )
+        start_index = len(results)
+        sent = sum(1 for row in results if row["sent"])
+        failures = [row for row in results if not row["sent"]]
+        failed = len(failures)
+        for index in range(start_index, len(raw_targets)):
+            await self._halt_if_blocked(session, task, account)
+            raw = raw_targets[index]
             joined_now = False
             entity: Any = None
             try:
@@ -707,22 +867,39 @@ class CampaignTasksMixin:
                         raise TaskFailure("文字素材内容为空", retryable=False)
                     sent_msg = await self._campaign_send_one(session, task, account, client, entity, body)
                 else:
-                    path = self._material_path(material)
-                    kwargs = {"caption": caption or None}
-                    if material.kind == MaterialKind.document:
-                        kwargs["force_document"] = True
-                    sent_msg = await client.send_file(entity, path, **kwargs)
-                    await self._record_campaign_sent(
+                    # 走统一的发送口：文件/图片也要记节流额度与动作时间，
+                    # 之前直接 send_file 让媒体发送完全绕过了每日配额和最小间隔。
+                    sent_msg = await self._campaign_send_one(
+                        session, task, account, client, entity, caption, material=material
+                    )
+            except Exception as exc:  # noqa: BLE001
+                if _extract_flood_wait(exc) is not None:
+                    # 与回队列状态一起落库；当前目标没有终态，不推进断点。
+                    raise await self._pause_for_flood(
                         session,
                         task,
                         account,
-                        entity,
-                        caption or f"[{MATERIAL_KIND_LABELS.get(material.kind.value, material.kind.value)}]",
-                        sent_msg,
-                    )
+                        exc,
+                        action_label="素材发送",
+                        checkpoint={
+                            "material_send_checkpoint": True,
+                            "sent": sent,
+                            "failed": failed,
+                            "total": len(raw_targets),
+                            "results": list(results),
+                        },
+                        progress_made=index > start_index,
+                    ) from exc
+                failed += 1
+                error = exc.error if isinstance(exc, TaskFailure) else describe_exception(exc)
+                result = {"target": raw, "sent": False, "error": error}
+                failures.append(result)
+                results.append(result)
+                await self._note_account_status(session, account, exc)
+                await self._mark_target_unreachable(session, account, raw, entity, exc)
+            else:
                 sent += 1
                 link = _message_link(entity, sent_msg)
-                # 飞书回传只认「有直链的成功发送」；未配置或写入失败都只记日志，继续发
                 pushed = (
                     await feishu_bitable.push_material_sent(
                         link=link,
@@ -733,18 +910,11 @@ class CampaignTasksMixin:
                     else False
                 )
                 results.append({"target": raw, "sent": True, "link": link, "feishu": pushed})
-                await self._report_progress(
-                    session, task, stage="sending",
-                    detail=f"已发 {sent}/{len(raw_targets)}", sent=sent, total=len(raw_targets),
-                    results=results[-50:],
-                )
-            except Exception as exc:  # noqa: BLE001
-                failed += 1
-                error = describe_exception(exc)
-                failures.append({"target": raw, "error": error})
-                results.append({"target": raw, "sent": False, "error": error})
-                await self._note_account_status(session, account, exc)
-                await self._mark_target_unreachable(session, account, raw, entity, exc)
+            await self._report_progress(
+                session, task, stage="sending", detail=f"已发 {sent}/{len(raw_targets)}",
+                sent=sent, failed=failed, total=len(raw_targets), flood_until="",
+                material_send_checkpoint=True, results=list(results),
+            )
             if index < len(raw_targets) - 1:
                 # 刚补过群的任务按加群间隔放慢，别在一分钟内连进好几个群
                 if joined_now:
@@ -849,6 +1019,10 @@ class CampaignTasksMixin:
             can_send = await resolve_can_send(client, chat)
             if can_send is not None:
                 dialog.can_send = can_send
+        except FLOOD_ERRORS:
+            # 限流不是「写会话失败」：抛回加群循环，让它标冷却并挂起，
+            # 否则这里吞掉以后下一个目标会立刻再撞一次。
+            raise
         except Exception as exc:  # noqa: BLE001 - 写会话失败不该把「已加群」判成失败
             self.log.warning(
                 "加群后写会话失败",
@@ -881,9 +1055,15 @@ class CampaignTasksMixin:
         min_interval = self._interval_of(payload, "min_interval", 20.0)
         max_interval = self._interval_of(payload, "max_interval", 60.0)
 
-        joined = already = 0
-        results: list[dict] = []
-        for index, target in enumerate(raw_targets):
+        results = _restore_prefix_checkpoint(
+            dict(task.result or {}), "join_group_checkpoint", raw_targets, legacy_count_key="joined"
+        )
+        start_index = len(results)
+        joined = sum(1 for row in results if row.get("joined"))
+        already = sum(1 for row in results if row.get("already"))
+        for index in range(start_index, len(raw_targets)):
+            await self._halt_if_blocked(session, task, account)
+            target = raw_targets[index]
             try:
                 # 开工前先报一句：加群本身就要等 20–60 秒的群间间隔，审核制群还要再等验证，
                 # 不报的话页面上就是「执行中」干等好几分钟，看着像卡死
@@ -926,11 +1106,6 @@ class CampaignTasksMixin:
                 # 加群成功后立刻落会话：否则群发页的目标群列表里看不到刚加的群
                 await self._remember_joined_chat(session, account, client, chat, target)
                 results.append({"target": target, "joined": True, "via": via})
-                await self._report_progress(
-                    session, task, stage="joining",
-                    detail=f"已加入 {joined}/{len(raw_targets)}：{target}",
-                    joined=joined, total=len(raw_targets),
-                )
             except InviteRequestSentError as exc:
                 # 审核制群：申请已提交就算走到了位——佩奇/NuoMi 的验证正是发生在这个阶段，
                 # 后续 auto_verify 会去把验证过掉，管理员才会放行。判成失败会直接跳过验证。
@@ -944,11 +1119,33 @@ class CampaignTasksMixin:
                 results.append({"target": target, "joined": False, "already": True, "detail": describe_exception(exc)})
             except (InviteHashInvalidError, ValueError) as exc:
                 results.append({"target": target, "joined": False, "error": describe_exception(exc)})
-            except Exception as exc:  # noqa: BLE001 - FloodWait 等交给调用方决定重试
+            except Exception as exc:  # noqa: BLE001
+                if _extract_flood_wait(exc) is not None:
+                    raise await self._pause_for_flood(
+                        session,
+                        task,
+                        account,
+                        exc,
+                        action_label="加群",
+                        checkpoint={
+                            "join_group_checkpoint": True,
+                            "joined": joined,
+                            "already": already,
+                            "total": len(raw_targets),
+                            "results": list(results),
+                        },
+                        progress_made=index > start_index,
+                    ) from exc
                 await self._apply_status(session, account, exc)
                 results.append({"target": target, "joined": False, "error": describe_exception(exc)})
                 if joined == 0 and len(results) == len(raw_targets):
                     raise self._failure(exc, "加群失败") from exc
+            await self._report_progress(
+                session, task, stage="joining",
+                detail=f"已处理 {len(results)}/{len(raw_targets)}：{target}",
+                joined=joined, already=already, total=len(raw_targets), flood_until="",
+                join_group_checkpoint=True, results=list(results),
+            )
             if index < len(raw_targets) - 1:
                 # 连着进群之间留出间隔：短时间连续加入是最容易被判异常的动作之一
                 await sleep_human(min_interval, max_interval, rng)
@@ -959,13 +1156,16 @@ class CampaignTasksMixin:
 
         # 加群后自动过验证：佩奇走 Cap、NuoMi 走 Turnstile，通道不同但都交给真 Chrome 打开。
         # 之所以挂在加群流程里同步做：验证链接寿命很短（佩奇 300s、NuoMi 60s），事后补来不及。
-        verified = failed_verify = 0
+        verified = sum(1 for item in results if item.get("verified") is True)
+        failed_verify = sum(1 for item in results if item.get("verified") is False)
+        verified_in_run = 0
         if joined > 0 and payload.get("auto_verify", True):
             verifier = GroupVerifier(client)
             for item in results:
-                if not item.get("joined"):
+                if not item.get("joined") or "verify" in item or "verified" in item or "verify_error" in item:
                     continue
                 try:
+                    await self._halt_if_blocked(session, task, account)
                     target_chat = await resolve_chat_entity(client, item["target"], session=session)
                     outcome = await verifier.handle(
                         target_chat, timeout=float(payload.get("verify_timeout") or 150)
@@ -978,8 +1178,37 @@ class CampaignTasksMixin:
                         failed_verify += 1
                         item["verified"] = False
                         item["verify_error"] = outcome.get("error") or outcome.get("reason") or "验证未通过"
-                except BaseException as exc:  # noqa: BLE001 - 单个群验证出问题不该拖垮整批
+                    verified_in_run += 1
+                except asyncio.CancelledError:
+                    raise
+                except BaseException as exc:  # noqa: BLE001 - 限流暂停，其余单个群验证出问题不拖垮整批
+                    if _extract_flood_wait(exc) is not None:
+                        raise await self._pause_for_flood(
+                            session,
+                            task,
+                            account,
+                            exc,
+                            action_label="加群验证",
+                            checkpoint={
+                                "join_group_checkpoint": True,
+                                "joined": joined,
+                                "already": already,
+                                "total": len(raw_targets),
+                                "results": list(results),
+                            },
+                            progress_made=len(results) > start_index or verified_in_run > 0,
+                        ) from exc
                     item["verify_error"] = f"{type(exc).__name__}: {str(exc)[:120]}"
+                    verified_in_run += 1
+                # 验证可能一个群卡好几分钟：逐群报进度，别让任务中心以为卡死，
+                # 也别让 Worker 的「长时间无进展」回收逻辑把它当成失联任务。
+                await self._report_progress(
+                    session, task, stage="verifying",
+                    detail=f"入群验证 {verified_in_run} 个：{item.get('target')}",
+                    verified=verified, verify_failed=failed_verify,
+                    total=len(raw_targets), flood_until="",
+                    join_group_checkpoint=True, results=list(results),
+                )
 
         summary = {
             "joined": joined,
@@ -1100,8 +1329,37 @@ class CampaignTasksMixin:
 
         result = dict(task.result or {})
         done = {str(item) for item in (result.get("done_targets") or [])}
-        joined = already = sent = pending = skipped = 0
-        results: list[dict] = []
+        if result.get("join_and_send_checkpoint"):
+            results = list(result.get("results") or [])
+            joined = sum(1 for row in results if row.get("joined"))
+            already = sum(1 for row in results if row.get("already"))
+            sent = sum(1 for row in results if row.get("sent"))
+            pending = sum(1 for row in results if row.get("pending_approval"))
+            skipped = sum(
+                1
+                for row in results
+                if row.get("error") == "入群验证未通过，已跳过发送"
+            )
+            done.update(str(row.get("target")) for row in results if row.get("target"))
+        else:
+            joined = already = sent = pending = skipped = 0
+            results = []
+        processed_in_run = 0
+
+        def _join_send_checkpoint() -> dict[str, Any]:
+            # 计数从 results 反推：当前目标若在「加群成功、验证/发送未完成」时被限流，
+            # 它还没进 results，不能提前算进 joined，否则断点会比实际多一条。
+            rows = list(results)
+            return {
+                "join_and_send_checkpoint": True,
+                "joined": sum(1 for row in rows if row.get("joined")),
+                "already": sum(1 for row in rows if row.get("already")),
+                "sent": sum(1 for row in rows if row.get("sent")),
+                "pending_approval": sum(1 for row in rows if row.get("pending_approval")),
+                "total": len(targets),
+                "done_targets": sorted(done),
+                "results": rows,
+            }
 
         cancelled = False
         for index, target in enumerate(targets):
@@ -1111,6 +1369,7 @@ class CampaignTasksMixin:
                 break
             if target in done:
                 continue
+            await self._halt_if_blocked(session, task, account)
             await self._report_progress(
                 session, task, stage="joining",
                 detail=f"正在处理 {index + 1}/{len(targets)}：{target}",
@@ -1135,28 +1394,72 @@ class CampaignTasksMixin:
                 item.update({"pending_approval": True, "detail": describe_exception(exc)})
                 done.add(target)
                 results.append(item)
+                processed_in_run += 1
+                await self._report_progress(
+                    session, task, stage="joining",
+                    detail=f"待审批：{target}",
+                    flood_until="",
+                    **_join_send_checkpoint(),
+                )
                 continue
             except (InviteHashExpiredError, InviteHashInvalidError, ValueError) as exc:
                 item["error"] = describe_exception(exc)
                 done.add(target)
                 results.append(item)
+                processed_in_run += 1
+                await self._report_progress(
+                    session, task, stage="joining",
+                    detail=f"跳过：{target}",
+                    flood_until="",
+                    **_join_send_checkpoint(),
+                )
                 continue
-            except Exception as exc:  # noqa: BLE001 - FloodWait 等交给上层判定重试
+            except Exception as exc:  # noqa: BLE001
+                if _extract_flood_wait(exc) is not None:
+                    raise await self._pause_for_flood(
+                        session,
+                        task,
+                        account,
+                        exc,
+                        action_label="加群群发",
+                        checkpoint=_join_send_checkpoint(),
+                        progress_made=processed_in_run > 0 or joined + already > 0,
+                    ) from exc
                 await self._apply_status(session, account, exc)
                 item["error"] = describe_exception(exc)
                 results.append(item)
+                processed_in_run += 1
+                await self._report_progress(
+                    session, task, stage="joining",
+                    detail=f"加群失败：{target}",
+                    flood_until="",
+                    **_join_send_checkpoint(),
+                )
                 continue
 
             if chat is None:
                 try:
                     chat = await resolve_chat_entity(client, target, session=session)
                 except Exception as exc:  # noqa: BLE001
+                    if _extract_flood_wait(exc) is not None:
+                        raise await self._pause_for_flood(
+                            session,
+                            task,
+                            account,
+                            exc,
+                            action_label="加群群发",
+                            checkpoint=_join_send_checkpoint(),
+                            progress_made=processed_in_run > 0 or joined + already > 0,
+                        ) from exc
                     item["error"] = f"加群后解析不到会话实体：{describe_exception(exc)}"
                     results.append(item)
+                    processed_in_run += 1
                     continue
 
-            # 自动过入群验证：没通过就不发，避免发出去也是白费
-            if auto_verify and not item.get("already"):
+            # 自动过入群验证：没通过就不发，避免发出去也是白费。
+            # 「已在群里」也要验证：上一次执行可能刚加完群、还没走完验证就吃了限流，
+            # 恢复时 Telegram 只会回 UserAlreadyParticipant，不能据此认定验证做过。
+            if auto_verify:
                 try:
                     outcome = await GroupVerifier(client).handle(chat, timeout=verify_timeout)
                     item["verify"] = outcome
@@ -1165,8 +1468,27 @@ class CampaignTasksMixin:
                         item["error"] = "入群验证未通过，已跳过发送"
                         done.add(target)
                         results.append(item)
+                        processed_in_run += 1
+                        await self._report_progress(
+                            session, task, stage="joining",
+                            detail=f"验证未通过：{target}",
+                            flood_until="",
+                            **_join_send_checkpoint(),
+                        )
                         continue
-                except BaseException as exc:  # noqa: BLE001 - 验证器故障不拖垮整批
+                except asyncio.CancelledError:
+                    raise
+                except BaseException as exc:  # noqa: BLE001 - 限流暂停，其余验证器故障不拖垮整批
+                    if _extract_flood_wait(exc) is not None:
+                        raise await self._pause_for_flood(
+                            session,
+                            task,
+                            account,
+                            exc,
+                            action_label="加群群发",
+                            checkpoint=_join_send_checkpoint(),
+                            progress_made=processed_in_run > 0 or joined + already > 0,
+                        ) from exc
                     item["verify_error"] = f"{type(exc).__name__}: {str(exc)[:120]}"
 
             # 加群后缓一下再发言：给群一个「我刚刚进来」的缓冲，也避开慢速模式
@@ -1188,13 +1510,25 @@ class CampaignTasksMixin:
                 item["link"] = _message_link(chat, sent_msg)
                 done.add(target)
             except Exception as exc:  # noqa: BLE001
+                if _extract_flood_wait(exc) is not None:
+                    raise await self._pause_for_flood(
+                        session,
+                        task,
+                        account,
+                        exc,
+                        action_label="加群群发",
+                        checkpoint=_join_send_checkpoint(),
+                        progress_made=processed_in_run > 0 or joined + already > 0,
+                    ) from exc
                 await self._apply_status(session, account, exc)
                 item["error"] = describe_exception(exc)
             results.append(item)
+            processed_in_run += 1
             await self._report_progress(
                 session, task, stage="sending",
                 detail=f"已发 {sent} 条 · 最新：{target}",
-                joined=joined + already, sent=sent, total=len(targets), done_targets=sorted(done),
+                flood_until="",
+                **_join_send_checkpoint(),
             )
             if index < len(targets) - 1:
                 await sleep_human(join_min, join_max, rng)
@@ -1249,6 +1583,7 @@ class CampaignTasksMixin:
         results: list[dict] = []
         usable = 0
         for index, target in enumerate(raw_targets):
+            await self._halt_if_blocked(session, task, account)
             row: dict = {"target": target}
             try:
                 entity = await resolve_entity(client, target)
@@ -1280,6 +1615,25 @@ class CampaignTasksMixin:
                 if row["worth_it"]:
                     usable += 1
             except BaseException as exc:  # noqa: BLE001 - 单个群失败继续
+                if isinstance(exc, asyncio.CancelledError):
+                    raise
+                if _extract_flood_wait(exc) is not None:
+                    # 只读的筛群也会吃 FloodWait：不能记一条「群检测失败」继续扫剩下 199 个
+                    raise await self._pause_for_flood(
+                        session,
+                        task,
+                        account,
+                        exc,
+                        action_label="筛群",
+                        checkpoint={
+                            "screen_groups_checkpoint": True,
+                            "scanned": index,
+                            "found": usable,
+                            "total": len(raw_targets),
+                            "results": list(results),
+                        },
+                        progress_made=index > 0,
+                    ) from exc
                 row.update({"ok": False, "error": f"{type(exc).__name__}: {str(exc)[:120]}"})
                 await self._note_account_status(session, account, exc)
             results.append(row)
@@ -1302,6 +1656,9 @@ class CampaignTasksMixin:
     async def _leave_group(self, session: Any, task: Task, account: Optional[TgAccount]) -> dict:
         """退群：频道用 LeaveChannel，普通群用 DeleteChatUser；可选删除本地会话。"""
         assert account is not None
+        # 退群也是要发请求的动作：同号前序任务刚吃过限流时，先过闸门再动手
+        self._ensure_sendable(account)
+        await self._throttle_gate(account, task)
         payload = dict(task.payload or {})
         raw_targets = [str(item).strip() for item in (payload.get("targets") or []) if str(item).strip()]
         single = str(payload.get("target") or "").strip()
@@ -1313,9 +1670,16 @@ class CampaignTasksMixin:
         rng = self._campaign_rng(task, payload)
         min_interval = self._interval_of(payload, "min_interval", 5.0)
         max_interval = self._interval_of(payload, "max_interval", 20.0)
-        left = failed = skipped = 0
-        results: list[dict] = []
-        for index, target in enumerate(raw_targets):
+        results = _restore_prefix_checkpoint(
+            dict(task.result or {}), "leave_group_checkpoint", raw_targets, legacy_count_key="left"
+        )
+        start_index = len(results)
+        left = sum(1 for row in results if row.get("left"))
+        skipped = sum(1 for row in results if row.get("skipped"))
+        failed = sum(1 for row in results if row.get("error"))
+        for index in range(start_index, len(raw_targets)):
+            await self._halt_if_blocked(session, task, account)
+            target = raw_targets[index]
             try:
                 entity = await resolve_entity(client, target)
             except ValueError:  # noqa: BLE001 - 找不到的群单独记，不拖垮整批
@@ -1325,11 +1689,38 @@ class CampaignTasksMixin:
                 results.append(
                     {"target": target, "left": False, "skipped": True, "detail": "本来就不在该群（无需退出）"}
                 )
+                await self._report_progress(
+                    session, task, stage="leaving", detail=f"已处理 {len(results)}/{len(raw_targets)}",
+                    left=left, skipped=skipped, failed=failed, total=len(raw_targets), flood_until="",
+                    leave_group_checkpoint=True, results=list(results),
+                )
                 continue
             except Exception as exc:  # noqa: BLE001
+                if _extract_flood_wait(exc) is not None:
+                    raise await self._pause_for_flood(
+                        session,
+                        task,
+                        account,
+                        exc,
+                        action_label="退群",
+                        checkpoint={
+                            "leave_group_checkpoint": True,
+                            "left": left,
+                            "skipped": skipped,
+                            "failed": failed,
+                            "total": len(raw_targets),
+                            "results": list(results),
+                        },
+                        progress_made=index > start_index,
+                    ) from exc
                 failed += 1
                 results.append({"target": target, "left": False, "error": describe_exception(exc)})
                 await self._note_account_status(session, account, exc)
+                await self._report_progress(
+                    session, task, stage="leaving", detail=f"已处理 {len(results)}/{len(raw_targets)}",
+                    left=left, skipped=skipped, failed=failed, total=len(raw_targets), flood_until="",
+                    leave_group_checkpoint=True, results=list(results),
+                )
                 continue
             try:
                 if isinstance(entity, (tl_types.Channel, tl_types.ChannelForbidden)):
@@ -1363,10 +1754,32 @@ class CampaignTasksMixin:
                         "detail": f"该群已无法访问（多半本来就不在）：{describe_exception(exc)}",
                     }
                 )
-            except Exception as exc:  # noqa: BLE001 - 单个群失败继续下一个
+            except Exception as exc:  # noqa: BLE001 - 限流整任务暂停，其它单群失败继续下一个
+                if _extract_flood_wait(exc) is not None:
+                    raise await self._pause_for_flood(
+                        session,
+                        task,
+                        account,
+                        exc,
+                        action_label="退群",
+                        checkpoint={
+                            "leave_group_checkpoint": True,
+                            "left": left,
+                            "skipped": skipped,
+                            "failed": failed,
+                            "total": len(raw_targets),
+                            "results": list(results),
+                        },
+                        progress_made=index > start_index,
+                    ) from exc
                 failed += 1
                 results.append({"target": target, "left": False, "error": describe_exception(exc)})
                 await self._note_account_status(session, account, exc)
+            await self._report_progress(
+                session, task, stage="leaving", detail=f"已处理 {len(results)}/{len(raw_targets)}",
+                left=left, skipped=skipped, failed=failed, total=len(raw_targets), flood_until="",
+                leave_group_checkpoint=True, results=list(results),
+            )
             if index < len(raw_targets) - 1:
                 await sleep_human(min_interval, max_interval, rng)
         # 只有真正失败（限流 / 网络 / 权限）才报失败；「本来就不在群里」算跳过
@@ -1400,17 +1813,35 @@ class CampaignTasksMixin:
         except ValueError as exc:
             raise TaskFailure(f"找不到目标群：{groups_raw[0]}", retryable=False) from exc
         except Exception as exc:  # noqa: BLE001
-            raise TaskFailure(f"群打不开（{group_raw}）：{describe_exception(exc)}", retryable=is_network_error(exc)) from exc
+            if _extract_flood_wait(exc) is not None:
+                raise await self._pause_for_flood(
+                    session, task, account, exc, action_label="强拉进群"
+                ) from exc
+            raise TaskFailure(f"群打不开（{groups_raw[0]}）：{describe_exception(exc)}", retryable=is_network_error(exc)) from exc
 
-        added = already = 0
-        failures: list[dict] = []
+        results = _restore_prefix_checkpoint(
+            dict(task.result or {}), "force_add_checkpoint", members, target_key="member", legacy_count_key="added"
+        )
+        start_index = len(results)
+        added = sum(1 for row in results if row.get("added"))
+        already = sum(1 for row in results if row.get("already"))
+        failures = [{"member": row["member"], "error": row["error"]} for row in results if row.get("error")]
         is_channel = isinstance(group, (tl_types.Channel, tl_types.ChannelForbidden))
-        for raw in members:
+        for index in range(start_index, len(members)):
+            await self._halt_if_blocked(session, task, account)
+            raw = members[index]
             try:
                 user = await client.get_entity(raw)
                 input_user = utils.get_input_user(user)
                 if input_user is None:
-                    failures.append({"member": raw, "error": "无法解析成员身份"})
+                    row = {"member": raw, "error": "无法解析成员身份"}
+                    failures.append(row)
+                    results.append(row)
+                    await self._report_progress(
+                        session, task, stage="adding", detail=f"已处理 {len(results)}/{len(members)}",
+                        added=added, already=already, total=len(members), flood_until="",
+                        force_add_checkpoint=True, results=list(results),
+                    )
                     continue
                 if is_channel:
                     await client(functions.channels.InviteToChannelRequest(channel=group, users=[input_user]))
@@ -1419,14 +1850,41 @@ class CampaignTasksMixin:
                         chat_id=int(group.id), user_id=input_user, fwd_limit=0
                     ))
                 added += 1
+                results.append({"member": raw, "added": True})
                 await self._throttle_record(account, task, cost=1)
             except UserAlreadyParticipantError:
                 already += 1
+                results.append({"member": raw, "already": True})
             except (UserNotMutualContactError, ChatAdminRequiredError) as exc:
-                failures.append({"member": raw, "error": describe_exception(exc)})
+                row = {"member": raw, "error": describe_exception(exc)}
+                failures.append(row)
+                results.append(row)
             except Exception as exc:  # noqa: BLE001
-                failures.append({"member": raw, "error": describe_exception(exc)})
+                if _extract_flood_wait(exc) is not None:
+                    raise await self._pause_for_flood(
+                        session,
+                        task,
+                        account,
+                        exc,
+                        action_label="强拉进群",
+                        checkpoint={
+                            "force_add_checkpoint": True,
+                            "added": added,
+                            "already": already,
+                            "total": len(members),
+                            "results": list(results),
+                        },
+                        progress_made=index > start_index,
+                    ) from exc
+                row = {"member": raw, "error": describe_exception(exc)}
+                failures.append(row)
+                results.append(row)
                 await self._note_account_status(session, account, exc)
+            await self._report_progress(
+                session, task, stage="adding", detail=f"已处理 {len(results)}/{len(members)}",
+                added=added, already=already, total=len(members), flood_until="",
+                force_add_checkpoint=True, results=list(results),
+            )
         if added == 0 and failures and not already:
             raise TaskFailure(f"强拉全部失败，首错：{failures[0]['error']}", retryable=False)
         return {"added": added, "already_in_group": already, "failed": len(failures), "failures": failures[:20]}
@@ -1434,10 +1892,15 @@ class CampaignTasksMixin:
     # ---------------- 吵群 / 拟人发言 ----------------
 
     async def _task_still_running(self, session: Any, task_id: uuid.UUID) -> bool:
-        """循环任务每轮检查：被页面取消（或其它状态变化）就收手。"""
+        """循环任务每轮检查：被页面取消（或其它状态变化）或改派给别的 Worker 就收手。"""
         from sqlalchemy import func, select
 
-        status_value = await session.scalar(select(Task.status).where(Task.id == task_id))
+        status_value = await session.scalar(
+            select(Task.status).where(
+                Task.id == task_id,
+                Task.worker_id == self.worker.worker_id,
+            )
+        )
         return status_value == TaskStatus.running
 
     async def _chat_loop(
@@ -1456,9 +1919,13 @@ class CampaignTasksMixin:
         min_interval = self._interval_of(payload, "min_interval", 8.0)
         max_interval = self._interval_of(payload, "max_interval", 30.0)
         reply_probability = min(1.0, max(0.0, float(payload.get("reply_probability") or 0.0)))
-        rng = self._campaign_rng(task, payload)
-        sent = cancelled = 0
-        for round_no in range(1, rounds + 1):
+        previous = dict(task.result or {})
+        start_round = int(previous.get("completed_rounds") or 0) + 1 if previous.get("chat_loop_checkpoint") else 1
+        # 随机序列跟着轮次走：续跑时用轮次当 salt，才不会再抽到第 1 轮用过的文本和间隔
+        rng = self._campaign_rng(task, payload, salt=start_round - 1)
+        sent = int(previous.get("sent") or 0) if previous.get("chat_loop_checkpoint") else 0
+        cancelled = 0
+        for round_no in range(start_round, rounds + 1):
             if not await self._task_still_running(session, task.id):
                 cancelled = rounds - round_no + 1
                 break
@@ -1473,29 +1940,37 @@ class CampaignTasksMixin:
                         recent = await client.get_messages(entity, limit=1)
                         if recent and getattr(recent[0], "id", None):
                             reply_to = recent[0].id
-                    except Exception:  # noqa: BLE001 - 拿不到最近消息就不回复
+                    except Exception as exc:  # noqa: BLE001 - 限流向上抛，其余拿不到最近消息就不回复
+                        if _extract_flood_wait(exc) is not None:
+                            raise
                         reply_to = None
                 await self._campaign_send_one(session, task, account, client, entity, text, reply_to=reply_to)
                 sent += 1
-                await self._publish_task_event(task, ok=True, detail=f"第 {round_no}/{rounds} 轮已发出")
+                await self._report_progress(
+                    session, task, stage="chatting",
+                    detail=f"第 {round_no}/{rounds} 轮已发出",
+                    sent=sent, total=rounds, completed_rounds=round_no,
+                    chat_loop_checkpoint=True, flood_until="",
+                )
             except Exception as exc:  # noqa: BLE001
-                wait = flood_wait_seconds(exc)
-                if wait:
-                    await note_flood(account, wait)
-                    self.log.warning(
-                        "循环发言被限流，等待后继续",
-                        extra={
-                            "worker_id": self.worker.worker_id,
-                            "account_id": str(account.id),
-                            "task_id": str(task.id),
-                            "wait": wait,
+                if _extract_flood_wait(exc) is not None:
+                    raise await self._pause_for_flood(
+                        session,
+                        task,
+                        account,
+                        exc,
+                        action_label="循环发言",
+                        checkpoint={
+                            "chat_loop_checkpoint": True,
+                            "completed_rounds": round_no - 1,
+                            "sent": sent,
+                            "total": rounds,
                         },
-                    )
-                    await asyncio.sleep(wait + 1)
-                else:
-                    status = map_exception_to_status(exc)
-                    await self._apply_status(session, account, exc, status)
-                    raise self._failure(exc, "循环发言失败", retryable=status is None) from exc
+                        progress_made=round_no > start_round,
+                    ) from exc
+                status = map_exception_to_status(exc)
+                await self._apply_status(session, account, exc, status)
+                raise self._failure(exc, "循环发言失败", retryable=status is None) from exc
             if round_no < rounds and await self._task_still_running(session, task.id):
                 await sleep_human(min_interval, max_interval, rng)
         return {"rounds": rounds, "sent": sent, "cancelled": cancelled}
@@ -1510,7 +1985,12 @@ class CampaignTasksMixin:
         if not texts:
             raise TaskFailure("吵群任务没有文本池", retryable=False)
         client = self._client(account.id)
-        entity = await self._resolve_group_entity(session, task, payload, client)
+        try:
+            entity = await self._resolve_group_entity(session, task, payload, client)
+        except Exception as exc:  # noqa: BLE001
+            if _extract_flood_wait(exc) is not None:
+                raise await self._pause_for_flood(session, task, account, exc, action_label="吵群") from exc
+            raise
 
         def make_text(_round_no: int, rng: Any) -> str:
             text = pick_random(texts, rng)
@@ -1534,7 +2014,12 @@ class CampaignTasksMixin:
             raise TaskFailure("拟人发言任务缺少人设", retryable=False)
         fallback = [str(item).strip() for item in (payload.get("texts") or []) if str(item).strip()]
         client = self._client(account.id)
-        entity = await self._resolve_group_entity(session, task, payload, client)
+        try:
+            entity = await self._resolve_group_entity(session, task, payload, client)
+        except Exception as exc:  # noqa: BLE001
+            if _extract_flood_wait(exc) is not None:
+                raise await self._pause_for_flood(session, task, account, exc, action_label="拟人发言") from exc
+            raise
         topic = payload.get("topic")
         use_ai = bool(payload.get("use_ai", True)) and ai_service.available
 
@@ -1551,6 +2036,10 @@ class CampaignTasksMixin:
                     reply = await ai_service.chat(messages, temperature=0.9)
                     if reply:
                         return naturalize(reply, rng) if payload.get("naturalize") else reply
+                except FLOOD_ERRORS:
+                    # 读上下文被限流不是「AI 抖动」：必须在原处抛出，交给 _chat_loop 暂停，
+                    # 退回文本池继续发只会在冷却期里接着撞。
+                    raise
                 except Exception:  # noqa: BLE001 - AI 抖动退回文本池，循环继续
                     self.log.warning(
                         "拟人发言 AI 生成失败，本轮退回文本池",

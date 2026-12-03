@@ -18,6 +18,10 @@ from __future__ import annotations
 import logging
 from typing import Any, Optional
 
+from telethon.errors import FloodPremiumWaitError, FloodWaitError
+
+FLOOD_ERRORS = (FloodWaitError, FloodPremiumWaitError)
+
 logger = logging.getLogger(__name__)
 
 #: 频道/超级群 id 前缀（Telegram 的约定：-100 + 原始 id）
@@ -56,6 +60,8 @@ async def resolve_entity(client: Any, raw: Any) -> Any:
                     extra={"original": str(raw), "resolved_with": str(candidate)},
                 )
             return entity
+        except FLOOD_ERRORS:
+            raise
         except Exception as exc:  # noqa: BLE001 - 换下一个候选继续试
             last_error = exc
     # 兜底一：拉一次会话列表把 Telethon 的实体缓存填上。
@@ -66,14 +72,20 @@ async def resolve_entity(client: Any, raw: Any) -> Any:
         for candidate in candidates:
             try:
                 return await client.get_entity(candidate)
+            except FLOOD_ERRORS:
+                raise
             except Exception as exc:  # noqa: BLE001
                 last_error = exc
+    except FLOOD_ERRORS:
+        raise
     except Exception as exc:  # noqa: BLE001 - 拉列表失败不阻塞，继续走下面的兜底
         logger.debug("预热会话缓存失败：%s", exc)
 
     # 兜底二：交给 telethon 用它的缓存直接处理原始值（例如已同步过的用户名）
     try:
         return await client.get_entity(raw)
+    except FLOOD_ERRORS:
+        raise
     except Exception as exc:  # noqa: BLE001
         last_error = exc
     assert last_error is not None
@@ -119,6 +131,8 @@ async def resolve_chat_entity(
             entity = await client.get_entity(f"@{name}")
             logger.info("按用户名解析会话成功", extra={"tg_chat_id": str(raw), "username": name})
             return entity
+        except FLOOD_ERRORS:
+            raise
         except Exception as exc:  # noqa: BLE001
             logger.debug("按用户名解析失败（改用 id）：%s", exc)
     return await resolve_entity(client, raw)
@@ -151,6 +165,8 @@ async def resolve_can_send(client: Any, entity: Any) -> Optional[bool]:
         )
     except (UserNotParticipantError, ChannelPrivateError):
         return False  # 不在群里 / 私有群：发不出去
+    except FLOOD_ERRORS:
+        raise
     except Exception as exc:  # noqa: BLE001 - 查不到不能阻断同步
         logger.warning(
             "查询群发言权限失败：%s", exc, extra={"tg_chat_id": getattr(entity, "id", None)}

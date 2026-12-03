@@ -665,6 +665,12 @@ async def bulk_throttle(
         if payload.reset_flood:
             account.flood_until = None
             account.flood_strikes = 0
+            # 只清 flood_until 不够：状态还是 limited 时，自动恢复逻辑（只扫 flood_until
+            # 非空的号）永远不会再碰它，人会一直看到「临时受限」。
+            current = account.status.value if hasattr(account.status, "value") else str(account.status)
+            if current == AccountStatus.limited.value:
+                account.status = AccountStatus.healthy
+                account.status_reason = ""
             flags = dict(account.risk_flags or {})
             flags.pop("downgrade", None)
             account.risk_flags = flags

@@ -71,9 +71,14 @@ class BotTokenError(RuntimeError):
 class BotSendError(RuntimeError):
     """发消息失败。retryable 决定任务回到队列还是直接判失败。"""
 
-    def __init__(self, message: str, *, retryable: bool = False) -> None:
+    def __init__(
+        self, message: str, *, retryable: bool = False, retry_after: Optional[float] = None
+    ) -> None:
         super().__init__(message)
         self.retryable = retryable
+        #: TelegramRetryAfter 给的秒数；调用方据此把任务推迟到冷却之后再跑，
+        #: 而不是继续拿同一个 Bot 撞限速。
+        self.retry_after = retry_after
 
 
 @dataclass
@@ -129,6 +134,19 @@ def describe_telegram_error(exc: BaseException) -> str:
     if isinstance(exc, (OSError, ConnectionError)):
         return "连不上 Telegram（网络不通），请检查服务器出网 / 代理配置"
     return f"操作失败：{type(exc).__name__}: {text}"
+
+
+def _retry_after_of(exc: BaseException) -> Optional[float]:
+    """TelegramRetryAfter（或带 retry_after 的包装异常）→ 冷却秒数。"""
+    raw = getattr(exc, "retry_after", None)
+    if raw is None:
+        return None
+    try:
+        # PTB 20+ 的 RetryAfter.retry_after 是 timedelta，旧版本是数字。
+        value = raw.total_seconds() if hasattr(raw, "total_seconds") else float(raw)
+    except (TypeError, ValueError):
+        return None
+    return value or None
 
 
 def _is_retryable(exc: BaseException) -> bool:
@@ -298,7 +316,11 @@ async def send_text(runtime: BotRuntime, chat_id: Union[int, str], text: str) ->
             timeout=TELEGRAM_CALL_TIMEOUT,
         )
     except Exception as exc:  # noqa: BLE001
-        raise BotSendError(describe_telegram_error(exc), retryable=_is_retryable(exc)) from exc
+        raise BotSendError(
+            describe_telegram_error(exc),
+            retryable=_is_retryable(exc),
+            retry_after=_retry_after_of(exc),
+        ) from exc
 
 
 async def forward_message(
@@ -316,7 +338,11 @@ async def forward_message(
             timeout=TELEGRAM_CALL_TIMEOUT,
         )
     except Exception as exc:  # noqa: BLE001
-        raise BotSendError(describe_telegram_error(exc), retryable=_is_retryable(exc)) from exc
+        raise BotSendError(
+            describe_telegram_error(exc),
+            retryable=_is_retryable(exc),
+            retry_after=_retry_after_of(exc),
+        ) from exc
 
 
 __all__ = [

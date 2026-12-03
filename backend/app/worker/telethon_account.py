@@ -22,6 +22,7 @@ from telethon.errors import (
     AuthKeyDuplicatedError,
     AuthKeyUnregisteredError,
     ChatWriteForbiddenError,
+    FloodPremiumWaitError,
     FloodWaitError,
     PeerFloodError,
     PhoneCodeExpiredError,
@@ -32,6 +33,7 @@ from telethon.errors import (
     SessionExpiredError,
     SessionPasswordNeededError,
     SessionRevokedError,
+    SlowModeWaitError,
     UserBannedInChannelError,
     FrozenMethodInvalidError,
     UserDeactivatedBanError,
@@ -45,12 +47,13 @@ from app.db import session_scope
 from app.models import AccountStatus, TgAccount
 from app.security import decrypt_secret
 from app.worker import metrics
-from app.worker.handlers import make_new_message_handler
 
 logger = logging.getLogger(__name__)
 
 #: 网络类错误：不改账号状态，只记 last_error 并重连
 NETWORK_ERRORS = (ConnectionError, TimeoutError, OSError, asyncio.TimeoutError)
+#: 账号级限流异常：非大会员账号常见 FloodPremiumWaitError（与 FloodWaitError 同属 FloodError，不继承后者）
+ACCOUNT_FLOOD_ERRORS = (FloodWaitError, FloodPremiumWaitError)
 
 
 class SessionNotAuthorized(RuntimeError):
@@ -82,12 +85,14 @@ class TaskFailure(RuntimeError):
         retryable: bool = True,
         requeue_after: Optional[int] = None,
         release_lease: bool = False,
+        count_attempt: bool = True,
     ) -> None:
         super().__init__(error)
         self.error = error
         self.retryable = retryable
         self.requeue_after = requeue_after
         self.release_lease = release_lease
+        self.count_attempt = count_attempt
 
 
 # ---------------- 错误映射（纯函数，便于测试） ----------------
@@ -114,7 +119,7 @@ def map_exception_to_status(exc: BaseException) -> Optional[AccountStatus]:
     if isinstance(exc, FrozenMethodInvalidError):
         # 420：账号被 Telegram 冻结，受限方法（改资料、发消息等）一律不可用
         return AccountStatus.frozen
-    if isinstance(exc, FloodWaitError):
+    if isinstance(exc, ACCOUNT_FLOOD_ERRORS):
         # 临时限流：等几十秒就过去，**不是封号**——标成「临时受限」而不是「冻结」，
         # 这样界面上能一眼看出「它在歇，不是在死」
         return AccountStatus.limited
@@ -172,8 +177,15 @@ def is_network_error(exc: BaseException) -> bool:
 
 
 def flood_wait_seconds(exc: BaseException) -> Optional[int]:
-    """FloodWait 还要等多少秒；不是限流则返回 None。"""
-    if isinstance(exc, FloodWaitError):
+    """账号级 FloodWait 还要等多少秒；不是账号级限流则返回 None。"""
+    if isinstance(exc, ACCOUNT_FLOOD_ERRORS):
+        return int(getattr(exc, "seconds", 0) or 0)
+    return None
+
+
+def slow_mode_wait_seconds(exc: BaseException) -> Optional[int]:
+    """群慢速模式（SlowModeWaitError）还要等多少秒；只针对单个群，不是全号限流。"""
+    if isinstance(exc, SlowModeWaitError):
         return int(getattr(exc, "seconds", 0) or 0)
     return None
 
@@ -194,8 +206,10 @@ def describe_exception(exc: BaseException) -> str:
         text = "该手机号已被 Telegram 封禁"
     elif isinstance(exc, (PhoneNumberInvalidError, PhoneNumberUnoccupiedError)):
         text = "手机号无效或未注册 Telegram"
-    elif isinstance(exc, FloodWaitError):
+    elif isinstance(exc, ACCOUNT_FLOOD_ERRORS):
         text = f"Telegram 限流，需要等待 {flood_wait_seconds(exc)} 秒"
+    elif isinstance(exc, SlowModeWaitError):
+        text = f"该群处于慢速模式，需要等待 {slow_mode_wait_seconds(exc)} 秒"
     elif isinstance(exc, PeerFloodError):
         text = "该号被 Telegram 限制发送（PeerFlood），已冻结"
     elif isinstance(exc, UserBannedInChannelError):
@@ -606,6 +620,9 @@ class AccountConnection:
         """注册事件处理器：新消息入库 + 群入退群事件静默记录。"""
         if not self.handler_enabled:
             return
+        # 延迟导入：handlers 反过来要用本模块的 flood_wait_seconds，模块级 import 会成环。
+        from app.worker.handlers import make_new_message_handler
+
         handler = make_new_message_handler(
             worker_id=self.worker_id, account_id=self.account_id, redis=self.redis
         )
@@ -795,6 +812,7 @@ class AccountConnection:
 
 
 __all__ = [
+    "ACCOUNT_FLOOD_ERRORS",
     "AccountConnection",
     "AccountSnapshot",
     "AccountUnavailable",
@@ -812,6 +830,7 @@ __all__ = [
     "map_exception_to_status",
     "persist_identity",
     "proxy_backend_available",
+    "slow_mode_wait_seconds",
     "snapshot_from_row",
     "telethon_proxy_argument",
 ]

@@ -21,6 +21,7 @@ from telethon import functions
 from telethon.tl import types as tl_types
 
 from app.config import settings
+from app.core.tasks import TaskClaimError
 from app.db import session_scope
 from app.models import (
     Dialog,
@@ -225,6 +226,10 @@ class GroupIntelMixin:
 
         运行中写 result 是安全的：任务真正结束时 `complete_task` 会用最终结果整体覆盖。
         """
+        owner = getattr(task, "worker_id", None)
+        if owner is not None and owner != self.worker.worker_id:
+            # 任务已被回收并改派给别人：旧进程不能再写 result，更不能继续发消息。
+            raise TaskClaimError(f"任务已被其他 Worker 接管：{task.id}")
         moment = _now().isoformat()
         snapshot = {
             "stage": stage,
@@ -245,6 +250,12 @@ class GroupIntelMixin:
             # 任务真正结束时 complete_task 会用最终结果整体覆盖，提前提交不会留脏数据。
             await session.commit()
         except Exception:  # noqa: BLE001 - 进度写不进去不能影响采集本身
+            # 提交失败后事务已经失效：不回滚的话，随后 _pause_for_flood / fail_task
+            # 复用同一个 session 写库会继续报错，把「进度写失败」放大成「任务收不了尾」。
+            try:
+                await session.rollback()
+            except Exception:  # noqa: BLE001
+                pass
             logger.debug("写入采集进度失败 task_id=%s", getattr(task, "id", ""))
         try:
             await self._publish_task_event(task, ok=True, detail=detail or stage)
@@ -264,7 +275,8 @@ class GroupIntelMixin:
             full = await self._full_chat(client, entity)
         except Exception as exc:  # noqa: BLE001
             wait = flood_wait_seconds(exc)
-            if wait:
+            if wait is not None:
+                await self._apply_status(session, account, exc)
                 raise TaskFailure(
                     f"Telegram 限流，{wait} 秒后重试：{describe_exception(exc)}", retryable=True, requeue_after=wait + 1
                 ) from exc
@@ -361,6 +373,14 @@ class GroupIntelMixin:
                         item.update({"ok": True, "kind": "invite", "title": title,
                                      "already_joined": bool(getattr(info, "already", False))})
                     except BaseException as exc:  # noqa: BLE001
+                        if isinstance(exc, asyncio.CancelledError):
+                            raise
+                        if flood_wait_seconds(exc) is not None:
+                            await self._pause_for_flood(
+                                session, task, account, exc,
+                                action_label="体检链接",
+                                progress_made=index > 0,
+                            )
                         item["error"] = f"邀请链接无效或已过期（{type(exc).__name__}）"
                     results.append(item)
                     continue
@@ -395,10 +415,22 @@ class GroupIntelMixin:
                     try:
                         await client(functions.channels.GetParticipantRequest(channel=entity, participant="me"))
                         item["joined"] = True
-                    except BaseException:  # noqa: BLE001 - 不在群里是常态
+                    except asyncio.CancelledError:
+                        raise
+                    except BaseException as exc:  # noqa: BLE001 - 不在群里是常态
+                        if flood_wait_seconds(exc) is not None:
+                            raise  # 交给外层统一熔断，别把限流吞成「没加入」
                         item["joined"] = False
                 ok_count += 1
             except BaseException as exc:  # noqa: BLE001 - 单条失败不影响整批
+                if isinstance(exc, asyncio.CancelledError):
+                    raise
+                if flood_wait_seconds(exc) is not None:
+                    await self._pause_for_flood(
+                        session, task, account, exc,
+                        action_label="体检链接",
+                        progress_made=index > 0,
+                    )
                 name = type(exc).__name__
                 if "UsernameNotOccupied" in name or "UsernameInvalid" in name:
                     item["error"] = "这个用户名不存在"
@@ -923,7 +955,8 @@ class GroupIntelMixin:
         await self._report_progress(session, task, stage="resolving", detail=f"正在解析链接：{link}")
 
         entity, joined_now, preview = await self._resolve_link(
-            client, link, join_if_missing=bool(payload.get("join_if_missing")), account=account, task=task
+            session, client, link,
+            join_if_missing=bool(payload.get("join_if_missing")), account=account, task=task,
         )
         tg_chat_id = int(getattr(entity, "id", 0) or 0)
         if not tg_chat_id:
@@ -1052,7 +1085,8 @@ class GroupIntelMixin:
         }
 
     async def _resolve_link(
-        self, client: Any, link: str, *, join_if_missing: bool, account: TgAccount, task: Task
+        self, session: Any, client: Any, link: str, *,
+        join_if_missing: bool, account: TgAccount, task: Task,
     ) -> tuple[Any, bool, dict]:
         """链接 → (群实体, 是否本次加入, 预览信息)。邀请链接先预览，避免「默默把人全加进去」。"""
         raw = link.strip()
@@ -1066,7 +1100,8 @@ class GroupIntelMixin:
                 invite = await client(functions.messages.CheckChatInviteRequest(hash=invite_hash))
             except Exception as exc:  # noqa: BLE001
                 wait = flood_wait_seconds(exc)
-                if wait:
+                if wait is not None:
+                    await self._apply_status(session, account, exc)
                     raise TaskFailure(
                         f"检查邀请链接被限流，{wait} 秒后重试：{describe_exception(exc)}",
                         retryable=True,
@@ -1094,7 +1129,8 @@ class GroupIntelMixin:
                 result = await client(functions.messages.ImportChatInviteRequest(hash=invite_hash))
             except Exception as exc:  # noqa: BLE001
                 wait = flood_wait_seconds(exc)
-                if wait:
+                if wait is not None:
+                    await self._apply_status(session, account, exc)
                     raise TaskFailure(
                         f"加入群被限流，{wait} 秒后重试：{describe_exception(exc)}", retryable=True, requeue_after=wait + 1
                     ) from exc
@@ -1111,7 +1147,8 @@ class GroupIntelMixin:
             entity = await client.get_entity(username)
         except Exception as exc:  # noqa: BLE001
             wait = flood_wait_seconds(exc)
-            if wait:
+            if wait is not None:
+                await self._apply_status(session, account, exc)
                 raise TaskFailure(
                     f"解析群链接被限流，{wait} 秒后重试：{describe_exception(exc)}", retryable=True, requeue_after=wait + 1
                 ) from exc
@@ -1159,11 +1196,15 @@ class GroupIntelMixin:
                     "需要群主到「群设置 → 成员 → 隐藏成员列表」关掉后才能采集。"
                 )
         except BaseException as exc:  # noqa: BLE001 - 读不到群详情不阻塞，继续做成员探测
+            if isinstance(exc, asyncio.CancelledError) or flood_wait_seconds(exc) is not None:
+                raise  # 限流/取消要交给任务层熔断，不能当成「读不到详情」
             self.log.debug("读群详情失败（继续探测成员）: %s", describe_exception(exc))
 
         try:
             await client(functions.channels.GetParticipantRequest(channel=entity, participant="me"))
         except BaseException as exc:  # noqa: BLE001
+            if isinstance(exc, asyncio.CancelledError) or flood_wait_seconds(exc) is not None:
+                raise
             name = type(exc).__name__
             if "NotParticipant" in name or "PARTICIPANT" in str(exc):
                 return (
@@ -1221,7 +1262,8 @@ class GroupIntelMixin:
                     participants = {}
             except Exception as exc:  # noqa: BLE001 - 单页失败不再无限重试
                 wait = flood_wait_seconds(exc)
-                if wait:
+                if wait is not None:
+                    await self._apply_status(session, account, exc)
                     raise TaskFailure(
                         f"拉成员被限流，{wait} 秒后重试：{describe_exception(exc)}",
                         retryable=True,

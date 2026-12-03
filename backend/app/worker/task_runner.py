@@ -26,7 +26,7 @@ from app.config import settings
 from app.core import audit as audit_core
 from app.core import events as core_events
 from app.core import leases as lease_core
-from app.core.tasks import complete_task, fail_task
+from app.core.tasks import TaskClaimError, complete_task, fail_task
 from app.db import session_scope
 from app.models import (
     MATERIAL_KIND_LABELS,
@@ -53,7 +53,7 @@ from app.services.throttle import note_flood
 from app.services.username import USERNAME_RULE_TEXT, normalize_username, validate_username
 from app.worker import login as login_flow
 from app.worker import metrics
-from app.worker.campaign_tasks import CampaignTasksMixin
+from app.worker.campaign_tasks import CampaignTasksMixin, _extract_flood_wait
 from app.worker.group_intel import GroupIntelMixin
 from app.worker.official_tasks import OfficialTasksMixin
 from app.worker.handlers import MessageData, message_data_from_telethon, persist_message
@@ -181,6 +181,15 @@ class TaskRunner(CampaignTasksMixin, GroupIntelMixin, OfficialTasksMixin):
                     self.log.info("任务状态已变化，跳过", extra={**extra, "status": _status_value(task.status)})
                     metrics.record_task_skipped(claim.type)
                     return False
+                if task.worker_id != self.worker.worker_id:
+                    # 任务已被「长时间无进展」回收并改派给别的 Worker：旧进程再跑一遍
+                    # 会重复加群/发消息，直到最后 complete_task 才发现容易太晚。
+                    self.log.info(
+                        "任务已改派给其它 Worker，跳过",
+                        extra={**extra, "owner": task.worker_id},
+                    )
+                    metrics.record_task_skipped(claim.type)
+                    return False
                 if task.account_id is None:
                     raise TaskFailure("用户号任务缺少 account_id", retryable=False)
                 account = await session.get(TgAccount, task.account_id)
@@ -224,7 +233,12 @@ class TaskRunner(CampaignTasksMixin, GroupIntelMixin, OfficialTasksMixin):
                     failure = TaskFailure(f"任务执行异常：{type(exc).__name__}: {exc}", retryable=True)
                     outcome = await self._fail_in_session(session, task, failure)
                 else:
-                    await complete_task(session, task, result)
+                    await complete_task(
+                        session,
+                        task,
+                        result,
+                        expected_worker_id=self.worker.worker_id,
+                    )
                     await self._publish_task_event(task, ok=True, detail="")
                     outcome = "ok"
             # 事务已提交，副作用放这里
@@ -247,6 +261,10 @@ class TaskRunner(CampaignTasksMixin, GroupIntelMixin, OfficialTasksMixin):
             return False
         except asyncio.CancelledError:
             raise
+        except TaskClaimError as exc:
+            self.log.warning("任务已被其他执行者接管，放弃旧收尾", extra={**extra, "error": str(exc)})
+            outcome = "stale"
+            return False
         except TaskFailure as exc:
             # 走到这里说明事务本身没起来（比如任务行已被删），用新会话收尾
             outcome = await self._record_failure(claim, exc)
@@ -268,6 +286,8 @@ class TaskRunner(CampaignTasksMixin, GroupIntelMixin, OfficialTasksMixin):
             failure.error,
             retryable=failure.retryable,
             requeue_after=failure.requeue_after,
+            count_attempt=failure.count_attempt,
+            expected_worker_id=self.worker.worker_id,
         )
         await self._publish_task_event(task, ok=False, detail=failure.error)
         if failure.release_lease and task.account_id is not None:
@@ -300,6 +320,8 @@ class TaskRunner(CampaignTasksMixin, GroupIntelMixin, OfficialTasksMixin):
                     failure.error,
                     retryable=failure.retryable,
                     requeue_after=failure.requeue_after,
+                    count_attempt=failure.count_attempt,
+                    expected_worker_id=self.worker.worker_id,
                 )
                 await self._publish_task_event(task, ok=False, detail=failure.error)
                 if failure.release_lease and task.account_id is not None:
@@ -382,6 +404,13 @@ class TaskRunner(CampaignTasksMixin, GroupIntelMixin, OfficialTasksMixin):
             try:
                 return await client.get_entity(f"@{username}")
             except Exception as exc:  # noqa: BLE001 - 解析不到就退回按 id
+                if flood_wait_seconds(exc) is not None:
+                    wait = flood_wait_seconds(exc)
+                    raise TaskFailure(
+                        f"会话解析被限流，{wait} 秒后重试：{describe_exception(exc)}",
+                        retryable=True,
+                        requeue_after=max(1, wait or 0) + 1,
+                    ) from exc
                 self.log.debug(
                     "按用户名解析会话失败，改用 id",
                     extra={"tg_chat_id": dialog.tg_chat_id, "username": username, "error": describe_exception(exc)},
@@ -391,6 +420,13 @@ class TaskRunner(CampaignTasksMixin, GroupIntelMixin, OfficialTasksMixin):
                 client, dialog.tg_chat_id, session=session, username_hint=username
             )
         except Exception as exc:  # noqa: BLE001
+            wait = flood_wait_seconds(exc)
+            if wait is not None:
+                raise TaskFailure(
+                    f"会话解析被限流，{wait} 秒后重试：{describe_exception(exc)}",
+                    retryable=True,
+                    requeue_after=max(1, wait) + 1,
+                ) from exc
             network = is_network_error(exc)
             raise TaskFailure(
                 f"会话打不开（tg_chat_id={dialog.tg_chat_id}）：{describe_exception(exc)}",
@@ -427,8 +463,8 @@ class TaskRunner(CampaignTasksMixin, GroupIntelMixin, OfficialTasksMixin):
         # 限流带上到期时间：界面能倒计时「还有多少秒」，熔断闸门也认这个时间；
         # worker 每轮扫一遍，到点自己把号恢复成正常
         wait = flood_wait_seconds(exc)
-        if wait:
-            account.flood_until = _now() + timedelta(seconds=wait)
+        if wait is not None:
+            account.flood_until = _now() + timedelta(seconds=max(1, wait))
         account.last_checked_at = _now()
         await session.flush()
         if resolved is AccountStatus.dead:
@@ -442,8 +478,8 @@ class TaskRunner(CampaignTasksMixin, GroupIntelMixin, OfficialTasksMixin):
     def _failure(exc: BaseException, prefix: str, *, retryable: Optional[bool] = None) -> TaskFailure:
         """业务异常 → TaskFailure；网络类默认可重试，其它默认不可重试。"""
         wait = flood_wait_seconds(exc)
-        if wait:
-            return TaskFailure(f"{prefix}：{describe_exception(exc)}", retryable=True, requeue_after=wait + 1)
+        if wait is not None:
+            return TaskFailure(f"{prefix}：{describe_exception(exc)}", retryable=True, requeue_after=max(1, wait) + 1)
         if retryable is None:
             retryable = is_network_error(exc)
         # 常见错误（账号被冻结、PeerFlood、永久双向）附一句人话解释，页面直接可读
@@ -617,42 +653,38 @@ class TaskRunner(CampaignTasksMixin, GroupIntelMixin, OfficialTasksMixin):
         }
 
     async def _send_message(self, session: AsyncSession, task: Task, account: Optional[TgAccount]) -> dict:
-        """员工确认后替用户号发出（只有 healthy 的号才发）。"""
+        """员工确认后替用户号发出（healthy 与临时限流的 limited 都发）。"""
         assert account is not None
         payload = dict(task.payload or {})
         text = str(payload.get("text") or "").strip()
         if not text:
             raise TaskFailure("发送任务缺少正文", retryable=False)
         status_value = _status_value(account.status)
-        if status_value != AccountStatus.healthy.value:
+        # limited 也要放行：冷却期由下面的节流闸门统一等，不能因为「同号别的任务刚被限流」
+        # 就把这条待发消息直接判成永久失败。
+        if status_value not in (AccountStatus.healthy.value, AccountStatus.limited.value):
             label = ACCOUNT_STATUS_LABELS.get(status_value, status_value)
             raise TaskFailure(f"账号不是正常状态（当前：{label}），不替它发送", retryable=False)
 
+        # 先过闸门再解析实体：冷却期内连解析都不做，避免继续往 Telegram 上撞
+        await self._throttle_gate(account, task)
         dialog = await self._load_dialog(session, task, payload)
         client = self._client(account.id)
-        entity = await self._resolve_entity(client, dialog, session)
+        try:
+            entity = await self._resolve_entity(client, dialog, session)
+        except TaskFailure as exc:
+            if _extract_flood_wait(exc) is not None:
+                raise await self._pause_for_flood(
+                    session, task, account, exc, action_label="单条发送", count_attempt=False
+                ) from exc
+            raise
         try:
             sent = await client.send_message(entity, text)
         except Exception as exc:  # noqa: BLE001
-            wait = flood_wait_seconds(exc)
-            if wait:
-                # 限流是临时的：写熔断冷却（期间别的发送类任务也会被闸门挡住），只记 last_error，不动状态
-                await note_flood(account, wait)
-                account.last_error = friendly_error_text(exc)[:512]
-                await session.flush()
-                self.log.warning(
-                    "发送被限流，稍后重试",
-                    extra={
-                        "worker_id": self.worker.worker_id,
-                        "account_id": str(account.id),
-                        "task_id": str(task.id),
-                        "wait": wait,
-                    },
-                )
-                raise TaskFailure(
-                    f"Telegram 限流，{wait} 秒后重试：{describe_exception(exc)}",
-                    retryable=True,
-                    requeue_after=wait + 1,
+            if _extract_flood_wait(exc) is not None:
+                # 统一收口：标 limited + 写 flood_until + 按冷却时长重排（不再提前 30 秒唤醒）
+                raise await self._pause_for_flood(
+                    session, task, account, exc, action_label="单条发送", count_attempt=False
                 ) from exc
             status = map_exception_to_status(exc)
             await self._apply_status(session, account, exc, status)
@@ -851,7 +883,7 @@ class TaskRunner(CampaignTasksMixin, GroupIntelMixin, OfficialTasksMixin):
             )
         except BaseException as exc:  # noqa: BLE001 - 其它写错误（限流等）不在这里判死
             wait = flood_wait_seconds(exc)
-            if wait:
+            if wait is not None:
                 account.last_error = f"写权限探测被限流（{wait}s）：{describe_exception(exc)}"[:512]
             elif is_network_error(exc):
                 pass
@@ -904,7 +936,7 @@ class TaskRunner(CampaignTasksMixin, GroupIntelMixin, OfficialTasksMixin):
             except Exception as exc:  # noqa: BLE001
                 detail["write_ok"] = False
                 wait = flood_wait_seconds(exc)
-                if wait:
+                if wait is not None:
                     await note_flood(account, wait)
                     detail["flood_wait"] = wait
                     score -= 25

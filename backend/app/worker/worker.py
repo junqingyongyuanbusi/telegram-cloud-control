@@ -19,7 +19,7 @@ from sqlalchemy import case, exists, func, literal, select, update
 from app.config import settings
 from app.core import events as core_events
 from app.core import leases as lease_core
-from app.core.tasks import requeue_stale_running, claim_tasks, reclaim_stale_running
+from app.core.tasks import fail_task, requeue_stale_running, claim_tasks, reclaim_stale_running
 from app.db import dispose_engine, session_scope
 from app.models import (
     AccountStatus,
@@ -99,12 +99,14 @@ class Worker:
                     claimer_id=self.worker_id,
                     older_than_seconds=max(60, settings.lease_ttl_seconds * 2),
                 )
-                # 再跨 worker 回收一次：worker_id 带 pid，重启后**换了名字**，
-                # 旧进程留下的 running 任务不属于新 worker，上面那步永远收不到它们——
-                # 于是页面上就出现「执行中」卡住不动的僵尸任务。
-                # 这里按时间窗回收（10 分钟无进展即视为中断），多副本部署也不会误伤别人的活。
+                # 再跨 worker 回收一次：旧 Worker 失联后账号租约会过期，新的 Worker 才能接管任务。
+                # 仍持有租约的任务只有超过 30 分钟没有数据库进展才会回收。
+                # 任务回收同时清理 worker_id 和 started_at，旧执行者无法再覆盖新状态。
+                recovery_now = datetime.now(tz=timezone.utc)
                 recovered += await requeue_stale_running(
-                    session, started_before=datetime.now(tz=timezone.utc) - timedelta(minutes=10)
+                    session,
+                    started_before=recovery_now - timedelta(minutes=10),
+                    inactive_before=recovery_now - timedelta(minutes=30),
                 )
         except Exception:  # noqa: BLE001 - 数据库暂时不通也要能起来重试
             self.log.exception("回收僵尸任务失败", extra={"worker_id": self.worker_id})
@@ -145,18 +147,18 @@ class Worker:
         while not self.stopping.is_set():
             try:
                 await self._tick()
-                # 运行期定期回收卡在「执行中」的任务。
-                # 只在启动时回收是不够的：Worker 跑着跑着某个任务挂住（等不到返回），
-                # 状态就一直停在 running，页面上永远显示「执行中」、进度 0。
-                # 每 60 秒扫一次，时间窗 5 分钟——卡住的任务最多 5 分钟后自动回队列或标失败。
+                # 运行期定期检查卡在「执行中」的任务。失联任务按租约窗口回收，
+                # 仍持有租约但超过 30 分钟没有数据库进展的任务也会重新排队。
                 now_mono = asyncio.get_running_loop().time()
                 if now_mono - last_reap > 60:
                     last_reap = now_mono
                     try:
                         async with session_scope() as session:
+                            recovery_now = datetime.now(tz=timezone.utc)
                             reaped = await requeue_stale_running(
                                 session,
-                                started_before=datetime.now(tz=timezone.utc) - timedelta(minutes=5),
+                                started_before=recovery_now - timedelta(minutes=5),
+                                inactive_before=recovery_now - timedelta(minutes=30),
                             )
                         if reaped:
                             self.log.warning(
@@ -382,24 +384,27 @@ class Worker:
         不主动恢复就永远等不到「下一次成功操作」。
         """
         now = datetime.now(tz=timezone.utc)
-        rows = list(
-            await session.scalars(
-                select(TgAccount).where(
-                    TgAccount.status == AccountStatus.limited,
-                    TgAccount.flood_until.is_not(None),
-                    TgAccount.flood_until <= now,
-                )
+        # 单条带条件的 UPDATE：先 SELECT 再逐行赋值会把「查询之后刚被别的协程写入的
+        # 新 flood_until」一起覆盖掉，等于提前解除刚生效的冷却。
+        result = await session.execute(
+            update(TgAccount)
+            .where(
+                TgAccount.status == AccountStatus.limited,
+                TgAccount.flood_until.is_not(None),
+                TgAccount.flood_until <= now,
+            )
+            .values(
+                status=AccountStatus.healthy,
+                status_reason="",
+                flood_until=None,
             )
         )
-        for account in rows:
-            account.status = AccountStatus.healthy
-            account.status_reason = ""
-            account.flood_until = None
-        if rows:
+        count = int(result.rowcount or 0)
+        if count:
             self.log.info(
-                "限流到期，已恢复为正常", extra={"worker_id": self.worker_id, "count": len(rows)}
+                "限流到期，已恢复为正常", extra={"worker_id": self.worker_id, "count": count}
             )
-        return len(rows)
+        return count
 
     async def _renew_cycle(self) -> None:
         """每 lease_renew_seconds 一次：续租 + 两种心跳 + 指标 + current_task。"""
@@ -552,7 +557,34 @@ class Worker:
             extra={"worker_id": self.worker_id, "count": len(tasks), "types": [_status_value(t.type) for t in tasks]},
         )
         claims = [ClaimedTask.from_orm(task) for task in tasks]
-        results = await asyncio.gather(*(self._run_claim(claim) for claim in claims), return_exceptions=True)
+        # 每号只留一条先跑：同号其它任务在锁上干等时 updated_at 不会刷新，
+        # 等满 30 分钟就会被 requeue_stale_running 误判成卡死。直接退回队列，
+        # 既不浪费 attempts，也让「等待上一轮」的续跑语义保持清楚。
+        seen_accounts: set[uuid.UUID] = set()
+        runnable: list[ClaimedTask] = []
+        deferred: list[ClaimedTask] = []
+        for claim in claims:
+            if claim.account_id is None:
+                runnable.append(claim)
+                continue
+            if claim.account_id in seen_accounts:
+                deferred.append(claim)
+            else:
+                seen_accounts.add(claim.account_id)
+                runnable.append(claim)
+        if deferred:
+            await self._defer_claims(deferred)
+        claims = runnable
+        account_locks: dict[uuid.UUID, asyncio.Lock] = {}
+
+        async def run_claim(claim: ClaimedTask) -> bool:
+            if claim.account_id is not None:
+                # 同号任务在读取账号状态前排队；吃到 FloodWait 后，后续任务能读到已提交的冷却时间。
+                async with account_locks.setdefault(claim.account_id, asyncio.Lock()):
+                    return await self._run_claim(claim)
+            return await self._run_claim(claim)
+
+        results = await asyncio.gather(*(run_claim(claim) for claim in claims), return_exceptions=True)
         for claim, item in zip(claims, results):
             if isinstance(item, BaseException):
                 self.log.error(
@@ -560,6 +592,25 @@ class Worker:
                     exc_info=item,
                     extra={"worker_id": self.worker_id, "task_id": str(claim.id), "task_type": claim.type},
                 )
+
+    async def _defer_claims(self, claims: list[ClaimedTask]) -> None:
+        """把同号的后续任务立刻退回队列，等前一条跑完再领。"""
+        ids = [claim.id for claim in claims]
+        try:
+            async with session_scope() as session:
+                rows = list(await session.scalars(select(Task).where(Task.id.in_(ids))))
+                for task in rows:
+                    await fail_task(
+                        session,
+                        task,
+                        "等待上一轮同号任务完成，稍后自动继续",
+                        retryable=True,
+                        requeue_after=30,
+                        count_attempt=False,
+                        expected_worker_id=self.worker_id,
+                    )
+        except Exception:  # noqa: BLE001 - 退回失败下一轮会重新回收，不能拖垮本轮
+            self.log.warning("同号任务退回队列失败", extra={"worker_id": self.worker_id, "count": len(ids)})
 
     async def _run_claim(self, claim: ClaimedTask) -> bool:
         """跑一条任务（信号量限流）。"""
