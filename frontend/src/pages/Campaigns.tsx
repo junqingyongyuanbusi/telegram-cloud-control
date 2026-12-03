@@ -503,7 +503,7 @@ function MaterialsTab() {
       title: t('campaigns:materials.colSize'),
       dataIndex: 'size_bytes',
       width: 90,
-      render: (value: number) => (value ? formatNumber(value) : <span className="tg-muted">—</span>),
+      render: (value: number) => (value ? formatBytes(value) : <span className="tg-muted">—</span>),
     },
     { title: t('campaigns:materials.colCreatedAt'), dataIndex: 'created_at', width: 170, render: (value: string) => formatTime(value) },
     {
