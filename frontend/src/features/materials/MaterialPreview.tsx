@@ -3,7 +3,7 @@
  * 发送侧 `_campaign_send_one` 用 send_file(caption=material.text)，本来就是一条消息。
  */
 import { DownloadOutlined, FileOutlined } from '@ant-design/icons';
-import { Alert, Button, Empty, Modal, Spin, Typography } from 'antd';
+import { Alert, Button, Empty, Modal, Spin, theme, Typography } from 'antd';
 import type { ReactNode } from 'react';
 import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -22,6 +22,7 @@ const BUBBLE_WIDTH = 420;
 
 export default function MaterialPreview({ material, onClose }: MaterialPreviewProps) {
   const { t } = useTranslation('campaigns');
+  const { token } = theme.useToken();
   const media = !!material && material.kind !== 'text';
   const { url, loading } = useMaterialFileUrl(material?.id, media);
   const [downloading, setDownloading] = useState(false);
@@ -42,15 +43,25 @@ export default function MaterialPreview({ material, onClose }: MaterialPreviewPr
         width: BUBBLE_WIDTH,
         maxWidth: '100%',
         margin: '0 auto',
-        background: '#fff',
+        background: token.colorBgElevated,
+        color: token.colorText,
         borderRadius: 12,
         overflow: 'hidden',
-        boxShadow: '0 1px 3px rgba(0, 0, 0, 0.16)',
+        boxShadow: token.boxShadowTertiary,
       }}
     >
       {content}
       {caption ? (
-        <div style={{ padding: '8px 12px 10px', whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>{caption}</div>
+        <div
+          style={{
+            padding: '8px 12px 10px',
+            whiteSpace: 'pre-wrap',
+            wordBreak: 'break-word',
+            color: token.colorText,
+          }}
+        >
+          {caption}
+        </div>
       ) : null}
     </div>
   );
@@ -83,7 +94,7 @@ export default function MaterialPreview({ material, onClose }: MaterialPreviewPr
             display: 'inline-flex',
             alignItems: 'center',
             justifyContent: 'center',
-            background: '#3390ec',
+            background: token.colorPrimary,
             color: '#fff',
             fontSize: 22,
             flex: 'none',
@@ -134,7 +145,7 @@ export default function MaterialPreview({ material, onClose }: MaterialPreviewPr
         </Button>,
       ]}
     >
-      <div style={{ background: '#dfe7ee', padding: 20, borderRadius: 8 }}>{body()}</div>
+      <div style={{ background: token.colorFillTertiary, padding: 20, borderRadius: 8 }}>{body()}</div>
     </Modal>
   );
 }
