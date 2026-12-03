@@ -38,6 +38,7 @@ import {
   ReloadOutlined,
   RocketOutlined,
   TeamOutlined,
+  UploadOutlined,
 } from '@ant-design/icons';
 import BulkResultModal from '../features/accounts/BulkResultModal';
 import AccountPickerModal from '../components/AccountPickerModal';
@@ -58,7 +59,7 @@ import {
 import { useAsyncData, useInterval } from '../hooks/useAsyncData';
 import { isEnglish, resolveEnumLabel } from '../i18n';
 import { notifySuccess, toast } from '../utils/feedback';
-import { formatNumber, formatTime } from '../utils/format';
+import { formatBytes, formatNumber, formatTime } from '../utils/format';
 import type {
   AccountOut,
   AccountStatus,
@@ -316,6 +317,8 @@ function MaterialsTab() {
   const [uploadCaption, setUploadCaption] = useState('');
   const [uploading, setUploading] = useState(false);
   const [uploadPercent, setUploadPercent] = useState<number | null>(null);
+  const [uploadBytes, setUploadBytes] = useState<{ loaded: number; total: number } | null>(null);
+  const [pendingFile, setPendingFile] = useState<File | null>(null);
   const [previewing, setPreviewing] = useState<MaterialOut | null>(null);
 
   /** 增删后的刷新：页码变了交给 useAsyncData 的依赖重新取数，没变就原地刷新 */
@@ -370,6 +373,37 @@ function MaterialsTab() {
       toast.error(t('campaigns:materials.importFileFailed'));
     }
     return Upload.LIST_IGNORE;
+  };
+
+  /** 选好的文件不立刻上传，等用户补好名称和配文再点保存 */
+  const startUpload = async () => {
+    const file = pendingFile;
+    if (!file) {
+      toast.warning(t('campaigns:materials.fileRequired'));
+      return;
+    }
+    const baseName = uploadName.trim() || file.name.replace(/\.[^.]+$/, '');
+    setUploading(true);
+    setUploadPercent(0);
+    setUploadBytes({ loaded: 0, total: file.size });
+    try {
+      await materialApi.upload(baseName, file, uploadCaption.trim() || undefined, (progress) => {
+        setUploadBytes({ loaded: progress.loaded, total: progress.total });
+        // 浏览器只保证数据交到了本机网络栈；服务端写完盘才算完成，先停在 99 等响应
+        setUploadPercent(progress.percent == null ? null : Math.min(99, progress.percent));
+      });
+      notifySuccess(t('campaigns:materials.uploaded', { name: baseName }));
+      setUploadName('');
+      setUploadCaption('');
+      setPendingFile(null);
+      refresh();
+    } catch {
+      /* client 已统一提示，保留名称、配文和已选文件方便重试 */
+    } finally {
+      setUploading(false);
+      setUploadBytes(null);
+      setUploadPercent(null);
+    }
   };
 
   const rename = async (material: MaterialOut, next: string) => {
@@ -543,27 +577,8 @@ function MaterialsTab() {
               toast.error(t('campaigns:materials.tooLarge'));
               return Upload.LIST_IGNORE;
             }
-            return true;
-          }}
-          customRequest={async (options) => {
-            const file = options.file as File;
-            const baseName = uploadName.trim() || file.name.replace(/\.[^.]+$/, '');
-            setUploading(true);
-            setUploadPercent(0);
-            try {
-              await materialApi.upload(baseName, file, uploadCaption.trim() || undefined, (progress) =>
-                setUploadPercent(progress.percent),
-              );
-              notifySuccess(t('campaigns:materials.uploaded', { name: baseName }));
-              setUploadName('');
-              setUploadCaption('');
-              refresh();
-            } catch {
-              /* client 已统一提示，保留填写的名称与配文方便重试 */
-            } finally {
-              setUploading(false);
-              setUploadPercent(null);
-            }
+            setPendingFile(file);
+            return Upload.LIST_IGNORE;
           }}
         >
           {uploading ? (
@@ -571,12 +586,32 @@ function MaterialsTab() {
               <p className="ant-upload-drag-icon">
                 <Spin />
               </p>
-              <p className="ant-upload-text">{t('campaigns:materials.uploading')}</p>
+              <p className="ant-upload-text">
+                {uploadBytes && uploadBytes.loaded < uploadBytes.total
+                  ? t('campaigns:materials.uploadProgress', {
+                      loaded: formatBytes(uploadBytes.loaded),
+                      total: formatBytes(uploadBytes.total),
+                    })
+                  : t('campaigns:materials.uploadSaving')}
+              </p>
               <Progress
                 percent={uploadPercent ?? 0}
                 status="active"
                 style={{ maxWidth: 320, margin: '0 auto' }}
               />
+            </>
+          ) : pendingFile ? (
+            <>
+              <p className="ant-upload-drag-icon">
+                <UploadOutlined />
+              </p>
+              <p className="ant-upload-text">
+                {t('campaigns:materials.selected', {
+                  name: pendingFile.name,
+                  size: formatBytes(pendingFile.size),
+                })}
+              </p>
+              <p className="ant-upload-hint">{t('campaigns:materials.reselectHint')}</p>
             </>
           ) : (
             <>
@@ -588,6 +623,17 @@ function MaterialsTab() {
             </>
           )}
         </Upload.Dragger>
+        <Button
+          type="primary"
+          block
+          icon={<UploadOutlined />}
+          loading={uploading}
+          disabled={!pendingFile || uploading}
+          onClick={() => void startUpload()}
+          style={{ marginTop: 8 }}
+        >
+          {t('campaigns:materials.uploadButton')}
+        </Button>
       </Card>
       <Table<MaterialOut>
         size="small"
