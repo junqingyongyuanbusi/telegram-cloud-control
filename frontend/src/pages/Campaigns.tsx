@@ -2404,7 +2404,7 @@ export default function Campaigns() {
             label={t('materialSend.ensureMembershipLabel')}
             name="ensure_membership"
             valuePropName="checked"
-            initialValue={false}
+            initialValue={true}
             className="tg-mat-join-missing"
             tooltip={t('materialSend.ensureMembershipTooltip')}
           >

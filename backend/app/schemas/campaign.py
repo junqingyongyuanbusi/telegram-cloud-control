@@ -245,7 +245,7 @@ class MaterialSendRequest(BulkScopeRequest):
     min_interval: float = Field(default=3.0, ge=1, le=60)
     max_interval: float = Field(default=8.0, ge=1, le=120)
     ensure_membership: bool = Field(
-        default=False,
+        default=True,
         description=(
             "不在群的号先加群再发：邀请链接目标先加群再发（已在群里自动跳过）；"
             "纯数字群 ID 没有邀请链接，加不了群，仍只发给已入群的号"

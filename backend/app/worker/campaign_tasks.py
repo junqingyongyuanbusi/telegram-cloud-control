@@ -857,7 +857,7 @@ class CampaignTasksMixin:
             raw_targets = [str(item).strip() for item in (payload.get("targets") or []) if str(item).strip()]
         if not raw_targets:
             raise TaskFailure("素材群发任务缺少目标", retryable=False)
-        ensure_membership = bool(payload.get("ensure_membership"))
+        ensure_membership = bool(payload.get("ensure_membership", True))
         auto_verify = bool(payload.get("auto_verify", True))
         verify_timeout = float(payload.get("verify_timeout") or 150)
         join_min = self._interval_of(payload, "join_min_interval", 20.0)
