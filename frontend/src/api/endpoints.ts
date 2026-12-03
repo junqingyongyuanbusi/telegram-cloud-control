@@ -513,15 +513,17 @@ export const materialApi = {
     api.post<MaterialImportResult>('/api/materials/import', { content }),
   upload: (name: string, file: File, caption?: string) => {
     const form = new FormData();
+    // 素材名放表单而不是查询串：中文名不必编码，也不占请求行长度
+    form.append('name', name);
     form.append('file', file);
     if (caption) form.append('caption', caption);
-    return api.post<MaterialOut>(
-      `/api/materials/upload?name=${encodeURIComponent(name)}`,
-      form,
+    return api.post<MaterialOut>('/api/materials/upload', form, {
       // 图片/视频经跨境链路上传经常超过默认 30s，超时会在浏览器侧直接中止。
-      { timeoutMs: 300_000 },
-    );
+      timeoutMs: 300_000,
+    });
   },
+  /** 备注素材名（媒体素材上传后改名字用） */
+  rename: (id: UUID, name: string) => api.patch<MaterialOut>(`/api/materials/${id}`, { name }),
   remove: (id: UUID) => api.del<OkResponse>(`/api/materials/${id}`),
   downloadUrl: (id: UUID) => `/api/materials/${id}?download=true`,
 };

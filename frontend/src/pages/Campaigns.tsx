@@ -40,6 +40,8 @@ import {
 import BulkResultModal from '../features/accounts/BulkResultModal';
 import AccountPickerModal from '../components/AccountPickerModal';
 import MaterialThumb from '../features/materials/MaterialThumb';
+import MaterialPreview from '../features/materials/MaterialPreview';
+import { downloadMaterial } from '../features/materials/materialMedia';
 import MaterialPicker from '../features/materials/MaterialSelect';
 import GroupIntelPickerButton from '../features/group/GroupIntelPicker';
 import { DetailDrawer, PageContainer, StatusBadge, TaskStatusTag } from '../components';
@@ -305,7 +307,9 @@ function MaterialsTab() {
   const [creating, setCreating] = useState(false);
   const [paste, setPaste] = useState('');
   const [importing, setImporting] = useState(false);
+  const [uploadName, setUploadName] = useState('');
   const [uploadCaption, setUploadCaption] = useState('');
+  const [previewing, setPreviewing] = useState<MaterialOut | null>(null);
 
   /** 增删后的刷新：页码变了交给 useAsyncData 的依赖重新取数，没变就原地刷新 */
   const refresh = (targetPage = page) => {
@@ -361,6 +365,18 @@ function MaterialsTab() {
     return Upload.LIST_IGNORE;
   };
 
+  const rename = async (material: MaterialOut, next: string) => {
+    const trimmed = next.trim();
+    if (!trimmed || trimmed === material.name) return;
+    await materialApi.rename(material.id, trimmed);
+    notifySuccess(t('campaigns:materials.renamed'));
+    void materials.reload();
+  };
+
+  const download = async (material: MaterialOut) => {
+    if (!(await downloadMaterial(material))) toast.error(t('campaigns:materials.previewFailed'));
+  };
+
   const remove = async (material: MaterialOut) => {
     await materialApi.remove(material.id);
     notifySuccess(t('campaigns:materials.deleted'));
@@ -382,10 +398,34 @@ function MaterialsTab() {
       dataIndex: 'id',
       width: 72,
       render: (_: string, record) => (
-        <MaterialThumb materialId={record.id} kind={record.kind} alt={record.name} />
+        <MaterialThumb
+          materialId={record.id}
+          kind={record.kind}
+          alt={record.name}
+          onClick={() => setPreviewing(record)}
+        />
       ),
     },
-    { title: t('campaigns:materials.colName'), dataIndex: 'name', width: 180 },
+    {
+      title: t('campaigns:materials.colName'),
+      dataIndex: 'name',
+      width: 180,
+      // 媒体素材可原地备注名称；文字素材的名称是成组用的编码，不做原地改
+      render: (value: string, record) => (
+        <Typography.Text
+          editable={
+            record.kind === 'text'
+              ? false
+              : {
+                  tooltip: t('campaigns:materials.renameHint'),
+                  onChange: (next) => void rename(record, next),
+                }
+          }
+        >
+          {value}
+        </Typography.Text>
+      ),
+    },
     {
       title: t('campaigns:materials.colKind'),
       dataIndex: 'kind',
@@ -412,13 +452,12 @@ function MaterialsTab() {
     { title: t('campaigns:materials.colCreatedAt'), dataIndex: 'created_at', width: 170, render: (value: string) => formatTime(value) },
     {
       title: t('campaigns:materials.colActions'),
-      width: 130,
+      width: 180,
       render: (_, record) => (
         <Space>
+          <a onClick={() => setPreviewing(record)}>{t('campaigns:materials.preview')}</a>
           {record.kind !== 'text' ? (
-            <a href={materialApi.downloadUrl(record.id)} target="_blank" rel="noreferrer">
-              {t('campaigns:materials.download')}
-            </a>
+            <a onClick={() => void download(record)}>{t('campaigns:materials.download')}</a>
           ) : null}
           <Button type="text" danger size="small" icon={<DeleteOutlined />} onClick={() => void remove(record)}>
             {t('campaigns:materials.delete')}
@@ -470,6 +509,14 @@ function MaterialsTab() {
         </Space.Compact>
       </Card>
       <Card size="small" title={t('campaigns:materials.uploadTitle')}>
+        <Input
+          placeholder={t('campaigns:materials.uploadNamePlaceholder')}
+          value={uploadName}
+          onChange={(event) => setUploadName(event.target.value)}
+          maxLength={128}
+          allowClear
+          style={{ marginBottom: 8 }}
+        />
         <Input.TextArea
           placeholder={t('campaigns:materials.captionPlaceholder')}
           value={uploadCaption}
@@ -483,10 +530,11 @@ function MaterialsTab() {
           showUploadList={false}
           customRequest={async (options) => {
             const file = options.file as File;
-            const baseName = file.name.replace(/\.[^.]+$/, '');
+            const baseName = uploadName.trim() || file.name.replace(/\.[^.]+$/, '');
             try {
               await materialApi.upload(baseName, file, uploadCaption.trim() || undefined);
               notifySuccess(t('campaigns:materials.uploaded', { name: baseName }));
+              setUploadName('');
               setUploadCaption('');
               refresh();
             } catch {
@@ -521,6 +569,7 @@ function MaterialsTab() {
           },
         }}
       />
+      <MaterialPreview material={previewing} onClose={() => setPreviewing(null)} />
     </div>
   );
 }

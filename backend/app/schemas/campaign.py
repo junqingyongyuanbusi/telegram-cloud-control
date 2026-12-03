@@ -593,6 +593,12 @@ class MaterialCreate(BaseModel):
         return self
 
 
+class MaterialRename(BaseModel):
+    """备注素材名：只改 name，不动文件、编号与内容。"""
+
+    name: str = Field(min_length=1, max_length=128, description="素材名（便于识别）")
+
+
 class MaterialOut(ORMModel):
     id: uuid.UUID
     name: str

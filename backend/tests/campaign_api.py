@@ -82,9 +82,14 @@ def part_a(api: Api) -> None:
     STATE["material_text"] = r.json()["id"]
 
     files = {"file": ("sample.png", io.BytesIO(PNG_BYTES), "image/png")}
-    r = api.post(f"/api/materials/upload?name=img-{SUFFIX}&caption=看图", files=files)
+    r = api.post(
+        "/api/materials/upload",
+        data={"name": f"img-{SUFFIX}", "caption": "看图"},
+        files=files,
+    )
     body = r.json()
     check("A2 上传媒体素材", r.status_code in (200, 201) and body.get("kind") == "photo", r.text[:100])
+    check("A2b 上传带素材名", body.get("name") == f"img-{SUFFIX}", body.get("name"))
     STATE["material_photo"] = body["id"]
 
     r = api.get("/api/materials", params={"page": 1, "page_size": 20})

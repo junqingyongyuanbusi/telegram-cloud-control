@@ -37,6 +37,7 @@ from app.schemas import (
     MaterialListResponse,
     MaterialNameGroup,
     MaterialOut,
+    MaterialRename,
 )
 from app.services.material_import import import_message_pairs, next_text_seq, parse_message_pairs
 
@@ -126,7 +127,7 @@ async def list_material_name_groups(
     """素材名可以重复：同名的一组就是一个可轮发的池（例如 007456 有 12 条）。
 
     分组只按 name 精确相等，不做前缀匹配，007456 与 007457 互不影响。
-    媒体素材没有名称（name 为空），不进池子。
+    媒体素材默认用文件名作名称，上传时填了素材名就用填的那个，同样按名称进池子。
     """
     conditions = [Material.name.is_not(None), Material.name != ""]
     if kind is not None:
@@ -220,7 +221,7 @@ async def import_materials(
 
 @router.post("/upload", response_model=MaterialOut, summary="上传媒体素材（图片 / 视频 / 文件）")
 async def upload_material(
-    name: str = Query(min_length=1, max_length=128, description="素材名"),
+    name: Optional[str] = Form(default=None, max_length=128, description="素材名；留空取文件名"),
     file: UploadFile = File(description="媒体文件，最大 20MB"),
     caption: Optional[str] = Form(default=None, max_length=4000, description="随媒体一起发送的文字"),
     session: AsyncSession = Depends(get_session),
@@ -233,6 +234,8 @@ async def upload_material(
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="文件超过 20MB 上限")
 
     original = (file.filename or "file").strip() or "file"
+    # 备注名留空就退回文件名（去扩展名），保证 name 始终非空、能按名称成组
+    material_name = ((name or "").strip() or pathlib.Path(original).stem.strip() or "素材")[:128]
     suffix = pathlib.Path(original).suffix.lower()
     kind = EXT_KIND.get(suffix, MaterialKind.document)
     stored = f"{uuid.uuid4().hex}{suffix or '.bin'}"
@@ -240,7 +243,7 @@ async def upload_material(
     target.write_bytes(content)
 
     row = Material(
-        name=name.strip(),
+        name=material_name,
         kind=kind,
         text=(caption or "").strip(),
         file_name=stored,
@@ -261,6 +264,32 @@ async def upload_material(
     await session.commit()
     await session.refresh(row)
     logger.info("上传素材 material_id=%s kind=%s bytes=%s by=%s", row.id, kind.value, len(content), user.username)
+    return _material_out(row)
+
+
+@router.patch("/{material_id}", response_model=MaterialOut, summary="改素材名")
+async def rename_material(
+    material_id: uuid.UUID,
+    payload: MaterialRename,
+    session: AsyncSession = Depends(get_session),
+    user: User = Depends(get_current_user),
+) -> MaterialOut:
+    row = await session.get(Material, material_id)
+    if row is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="素材不存在")
+    previous = row.name
+    row.name = payload.name.strip()
+    await write_audit(
+        session,
+        action="material.rename",
+        user_id=user.id,
+        target_type="material",
+        target_id=str(material_id),
+        detail={"from": previous, "to": row.name},
+    )
+    await session.commit()
+    await session.refresh(row)
+    logger.info("素材改名 material_id=%s %s -> %s by=%s", material_id, previous, row.name, user.username)
     return _material_out(row)
 
 
