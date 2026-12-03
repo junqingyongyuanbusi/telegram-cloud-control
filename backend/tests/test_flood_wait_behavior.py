@@ -23,7 +23,7 @@ from typing import Any
 from unittest.mock import patch
 
 from telethon import functions
-from telethon.errors import FloodWaitError, UserAlreadyParticipantError
+from telethon.errors import FloodWaitError, InviteRequestSentError, UserAlreadyParticipantError
 from telethon.tl import types as tl_types
 
 from app.core import tasks as task_core
@@ -455,6 +455,49 @@ class FloodWaitBehaviorTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([t for t, _ in client.sent], ["@g1", "@g2", "@g3"])
             self.assertEqual(task.result["sent"], 3)
             self.assertEqual(task.result["failed"], 0)
+
+    async def test_material_send_records_join_request_as_pending_approval(self) -> None:
+        """需要管理员审批的群：入群申请已提交，记待审批而不是失败。"""
+        client = _ScriptedClient()
+        client.fail_on_join["@lg2"] = InviteRequestSentError(request=None)
+        harness = _Harness(client)
+        account = harness.add(TgAccount, _make_account())
+        material = harness.add(
+            Material,
+            types.SimpleNamespace(
+                id=uuid.uuid4(),
+                name="物料",
+                kind=MaterialKind.text,
+                text="正文",
+                file_name=None,
+            ),
+        )
+        task = harness.add(
+            Task,
+            _make_task(
+                TaskType.material_send,
+                account.id,
+                {
+                    "material_id": str(material.id),
+                    "targets": ["@lg1", "@lg2"],
+                    "ensure_membership": True,
+                    "auto_verify": False,
+                    "min_interval": 0,
+                    "max_interval": 0,
+                },
+            ),
+        )
+
+        with self._bind_session(harness):
+            ok = await harness.run_once(task)
+
+        self.assertTrue(ok)
+        self.assertEqual(task.status, TaskStatus.completed)
+        self.assertEqual([t for t, _ in client.sent], ["@lg1"])
+        self.assertEqual(task.result["sent"], 1)
+        self.assertEqual(task.result["failed"], 0)
+        self.assertEqual(task.result["pending_approval"], 1)
+        self.assertTrue(task.result["results"][1]["pending_approval"])
 
     async def test_material_send_wrapped_resolve_flood_wait_also_pauses_and_refund_only_on_progress(self) -> None:
         client = _ScriptedClient()

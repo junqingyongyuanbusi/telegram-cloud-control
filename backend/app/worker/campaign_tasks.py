@@ -871,7 +871,8 @@ class CampaignTasksMixin:
         )
         start_index = len(results)
         sent = sum(1 for row in results if row["sent"])
-        failures = [row for row in results if not row["sent"]]
+        pending_approval = sum(1 for row in results if row.get("pending_approval"))
+        failures = [row for row in results if not row["sent"] and not row.get("pending_approval")]
         failed = len(failures)
         for index in range(start_index, len(raw_targets)):
             await self._halt_if_blocked(session, task, account)
@@ -918,13 +919,25 @@ class CampaignTasksMixin:
                         },
                         progress_made=index > start_index,
                     ) from exc
-                failed += 1
-                error = exc.error if isinstance(exc, TaskFailure) else describe_exception(exc)
-                result = {"target": raw, "sent": False, "error": error}
-                failures.append(result)
-                results.append(result)
-                await self._note_account_status(session, account, exc)
-                await self._mark_target_unreachable(session, account, raw, entity, exc)
+                if isinstance(exc, InviteRequestSentError):
+                    # 需要管理员审批的群：申请已提交，这次发不出去，但不算失败
+                    pending_approval += 1
+                    results.append(
+                        {
+                            "target": raw,
+                            "sent": False,
+                            "pending_approval": True,
+                            "error": "已提交入群申请，等待管理员通过",
+                        }
+                    )
+                else:
+                    failed += 1
+                    error = exc.error if isinstance(exc, TaskFailure) else describe_exception(exc)
+                    result = {"target": raw, "sent": False, "error": error}
+                    failures.append(result)
+                    results.append(result)
+                    await self._note_account_status(session, account, exc)
+                    await self._mark_target_unreachable(session, account, raw, entity, exc)
             else:
                 sent += 1
                 link = _message_link(entity, sent_msg)
@@ -958,6 +971,7 @@ class CampaignTasksMixin:
             "kind": material.kind.value,
             "sent": sent,
             "failed": failed,
+            "pending_approval": pending_approval,
             "results": results[:100],
             "failures": failures[:20],
         }
