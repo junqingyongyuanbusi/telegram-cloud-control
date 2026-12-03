@@ -15,9 +15,11 @@ import {
   Form,
   Input,
   InputNumber,
+  Progress,
   Segmented,
   Select,
   Space,
+  Spin,
   Switch,
   Table,
   Tag,
@@ -297,6 +299,9 @@ function CoveragePreview() {
 
 // ---------------------------------------------------------------- 素材库
 
+/** 与后端上传接口的上限一致 */
+const MATERIAL_MAX_BYTES = 20 * 1024 * 1024;
+
 function MaterialsTab() {
   const { t, i18n } = useTranslation(['campaigns', 'common']);
   const [page, setPage] = useState(1);
@@ -309,6 +314,8 @@ function MaterialsTab() {
   const [importing, setImporting] = useState(false);
   const [uploadName, setUploadName] = useState('');
   const [uploadCaption, setUploadCaption] = useState('');
+  const [uploading, setUploading] = useState(false);
+  const [uploadPercent, setUploadPercent] = useState<number | null>(null);
   const [previewing, setPreviewing] = useState<MaterialOut | null>(null);
 
   /** 增删后的刷新：页码变了交给 useAsyncData 的依赖重新取数，没变就原地刷新 */
@@ -515,6 +522,7 @@ function MaterialsTab() {
           onChange={(event) => setUploadName(event.target.value)}
           maxLength={128}
           allowClear
+          disabled={uploading}
           style={{ marginBottom: 8 }}
         />
         <Input.TextArea
@@ -523,30 +531,62 @@ function MaterialsTab() {
           onChange={(event) => setUploadCaption(event.target.value)}
           maxLength={1024}
           autoSize={{ minRows: 1, maxRows: 3 }}
+          disabled={uploading}
           style={{ marginBottom: 8 }}
         />
         <Upload.Dragger
           multiple={false}
           showUploadList={false}
+          disabled={uploading}
+          beforeUpload={(file) => {
+            if (file.size > MATERIAL_MAX_BYTES) {
+              toast.error(t('campaigns:materials.tooLarge'));
+              return Upload.LIST_IGNORE;
+            }
+            return true;
+          }}
           customRequest={async (options) => {
             const file = options.file as File;
             const baseName = uploadName.trim() || file.name.replace(/\.[^.]+$/, '');
+            setUploading(true);
+            setUploadPercent(0);
             try {
-              await materialApi.upload(baseName, file, uploadCaption.trim() || undefined);
+              await materialApi.upload(baseName, file, uploadCaption.trim() || undefined, (progress) =>
+                setUploadPercent(progress.percent),
+              );
               notifySuccess(t('campaigns:materials.uploaded', { name: baseName }));
               setUploadName('');
               setUploadCaption('');
               refresh();
             } catch {
-              /* client 已统一提示 */
+              /* client 已统一提示，保留填写的名称与配文方便重试 */
+            } finally {
+              setUploading(false);
+              setUploadPercent(null);
             }
           }}
         >
-          <p className="ant-upload-drag-icon">
-            <InboxOutlined />
-          </p>
-          <p className="ant-upload-text">{t('campaigns:materials.uploadText')}</p>
-          <p className="ant-upload-hint">{t('campaigns:materials.uploadHint')}</p>
+          {uploading ? (
+            <>
+              <p className="ant-upload-drag-icon">
+                <Spin />
+              </p>
+              <p className="ant-upload-text">{t('campaigns:materials.uploading')}</p>
+              <Progress
+                percent={uploadPercent ?? 0}
+                status="active"
+                style={{ maxWidth: 320, margin: '0 auto' }}
+              />
+            </>
+          ) : (
+            <>
+              <p className="ant-upload-drag-icon">
+                <InboxOutlined />
+              </p>
+              <p className="ant-upload-text">{t('campaigns:materials.uploadText')}</p>
+              <p className="ant-upload-hint">{t('campaigns:materials.uploadHint')}</p>
+            </>
+          )}
         </Upload.Dragger>
       </Card>
       <Table<MaterialOut>

@@ -2,7 +2,7 @@
  * 接口封装。路径与 docs/API_CONTRACT.md（v1）逐条对应。
  * 所有函数只做「拼路径 + 传参 + 解析」，不做业务判断。
  */
-import { ApiError, api, type QueryValue, type RequestOptions } from './client';
+import { ApiError, api, uploadWithProgress, type QueryValue, type RequestOptions, type UploadProgress } from './client';
 import { buildQuery } from './client';
 import type {
   AccountCreate,
@@ -511,15 +511,16 @@ export const materialApi = {
     api.post<MaterialOut>('/api/materials', { ...payload, kind: 'text' }),
   importPaste: (content: string) =>
     api.post<MaterialImportResult>('/api/materials/import', { content }),
-  upload: (name: string, file: File, caption?: string) => {
+  upload: (name: string, file: File, caption?: string, onProgress?: (progress: UploadProgress) => void) => {
     const form = new FormData();
     // 素材名放表单而不是查询串：中文名不必编码，也不占请求行长度
     form.append('name', name);
     form.append('file', file);
     if (caption) form.append('caption', caption);
-    return api.post<MaterialOut>('/api/materials/upload', form, {
-      // 图片/视频经跨境链路上传经常超过默认 30s，超时会在浏览器侧直接中止。
+    // 走 XHR 才拿得到上传进度：跨境链路上传几十秒，页面必须看得见
+    return uploadWithProgress<MaterialOut>('/api/materials/upload', form, {
       timeoutMs: 300_000,
+      onProgress,
     });
   },
   /** 备注素材名（媒体素材上传后改名字用） */

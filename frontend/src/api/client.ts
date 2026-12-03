@@ -274,6 +274,74 @@ export async function request<T>(path: string, options: RequestOptions = {}): Pr
   return payload as T;
 }
 
+export interface UploadProgress {
+  loaded: number;
+  total: number;
+  /** 0-100；服务端没给长度时为 null */
+  percent: number | null;
+}
+
+/**
+ * 文件上传走 XHR：fetch 拿不到上传进度，跨境链路上传一个几 MB 的图片要几十秒，
+ * 页面没有进度用户会以为没反应直接刷新，请求被浏览器中止（外网 nginx 记 499）。
+ */
+export function uploadWithProgress<T>(
+  path: string,
+  form: FormData,
+  options: { timeoutMs?: number; onProgress?: (progress: UploadProgress) => void } = {},
+): Promise<T> {
+  const { timeoutMs = 300_000, onProgress } = options;
+  return new Promise<T>((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', path, true);
+    for (const [key, value] of Object.entries(buildHeaders(form))) xhr.setRequestHeader(key, value);
+    xhr.timeout = timeoutMs;
+    xhr.upload.onprogress = (event) => {
+      if (!event.lengthComputable) {
+        onProgress?.({ loaded: event.loaded, total: 0, percent: null });
+        return;
+      }
+      onProgress?.({
+        loaded: event.loaded,
+        total: event.total,
+        percent: Math.min(100, Math.round((event.loaded / event.total) * 100)),
+      });
+    };
+    xhr.onload = () => {
+      let payload: unknown = null;
+      try {
+        payload = xhr.responseText ? JSON.parse(xhr.responseText) : null;
+      } catch {
+        payload = xhr.responseText;
+      }
+      if (xhr.status >= 200 && xhr.status < 300) {
+        resolve(payload as T);
+        return;
+      }
+      const detail = extractDetail(payload);
+      const message = messageForStatus(xhr.status, detail, path);
+      if (xhr.status === 401) {
+        setToken(null);
+        emitUnauthorized();
+      } else {
+        notifyError(message);
+      }
+      reject(new ApiError(xhr.status, message, path, detail, payload));
+    };
+    xhr.onerror = () => {
+      const error = new ApiError(0, i18n.t('api:networkError'), path);
+      notifyError(error.message);
+      reject(error);
+    };
+    xhr.ontimeout = () => {
+      const error = new ApiError(0, i18n.t('api:timeout'), path);
+      notifyError(error.message);
+      reject(error);
+    };
+    xhr.send(form);
+  });
+}
+
 /**
  * 二进制下载（导出 CSV）：
  * 后端回 text/csv + Content-Disposition，这里把 Blob 与文件名一起交给页面，

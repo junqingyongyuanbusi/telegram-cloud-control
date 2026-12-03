@@ -69,6 +69,8 @@
     "uploadTitle": "上传媒体素材（图片 / 视频 / 文件，最大 20MB）",
     "uploadText": "点击或拖拽文件到这里上传",
     "uploadHint": "素材名可留空，默认取文件名；配文和图片会作为同一条消息发出",
+    "uploading": "正在上传，请勿刷新或关闭页面",
+    "tooLarge": "文件超过 20MB 上限，请压缩后再上传",
     "uploadNamePlaceholder": "素材名（可选，便于识别；留空取文件名）",
     "renameHint": "点击改素材名",
     "renamed": "素材名已更新",

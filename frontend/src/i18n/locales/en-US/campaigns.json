@@ -69,6 +69,8 @@
     "uploadTitle": "Upload Media Material (Photo / Video / File, max 20MB)",
     "uploadText": "Click or drag a file here to upload",
     "uploadHint": "Leave the name empty to use the filename; the caption is sent with the media as one message",
+    "uploading": "Uploading. Do not refresh or close this page.",
+    "tooLarge": "File exceeds the 20 MB limit. Compress it and try again.",
     "uploadNamePlaceholder": "Material name (optional, defaults to the filename)",
     "renameHint": "Click to rename",
     "renamed": "Material renamed",
