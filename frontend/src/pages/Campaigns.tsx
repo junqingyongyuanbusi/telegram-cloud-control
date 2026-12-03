@@ -305,6 +305,7 @@ function MaterialsTab() {
   const [creating, setCreating] = useState(false);
   const [paste, setPaste] = useState('');
   const [importing, setImporting] = useState(false);
+  const [uploadCaption, setUploadCaption] = useState('');
 
   /** 增删后的刷新：页码变了交给 useAsyncData 的依赖重新取数，没变就原地刷新 */
   const refresh = (targetPage = page) => {
@@ -469,6 +470,13 @@ function MaterialsTab() {
         </Space.Compact>
       </Card>
       <Card size="small" title={t('campaigns:materials.uploadTitle')}>
+        <Input.TextArea
+          placeholder={t('campaigns:materials.captionPlaceholder')}
+          value={uploadCaption}
+          onChange={(event) => setUploadCaption(event.target.value)}
+          autoSize={{ minRows: 1, maxRows: 3 }}
+          style={{ marginBottom: 8 }}
+        />
         <Upload.Dragger
           multiple={false}
           showUploadList={false}
@@ -476,8 +484,9 @@ function MaterialsTab() {
             const file = options.file as File;
             const baseName = file.name.replace(/\.[^.]+$/, '');
             try {
-              await materialApi.upload(baseName, file);
+              await materialApi.upload(baseName, file, uploadCaption.trim() || undefined);
               notifySuccess(t('campaigns:materials.uploaded', { name: baseName }));
+              setUploadCaption('');
               refresh();
             } catch {
               /* client 已统一提示 */
