@@ -531,12 +531,12 @@ function MaterialsTab() {
         </Space>
       </Card>
       <Card size="small" title={t('campaigns:materials.createTextTitle')}>
-        <Space.Compact style={{ width: '100%' }}>
+        <Space direction="vertical" size={8} style={{ width: '100%' }}>
           <Input
             placeholder={t('campaigns:materials.namePlaceholder')}
             value={name}
             onChange={(event) => setName(event.target.value)}
-            style={{ width: 240 }}
+            style={{ maxWidth: 320 }}
           />
           <Input.TextArea
             placeholder={t('campaigns:materials.textPlaceholder')}
@@ -544,96 +544,102 @@ function MaterialsTab() {
             onChange={(event) => setText(event.target.value)}
             autoSize={{ minRows: 2, maxRows: 4 }}
           />
-          <Button type="primary" icon={<PlusOutlined />} loading={creating} onClick={() => void createText()}>
-            {t('common:save')}
-          </Button>
-        </Space.Compact>
+          <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+            <Button type="primary" icon={<PlusOutlined />} loading={creating} onClick={() => void createText()}>
+              {t('common:save')}
+            </Button>
+          </div>
+        </Space>
       </Card>
       <Card size="small" title={t('campaigns:materials.uploadTitle')}>
-        <Input
-          placeholder={t('campaigns:materials.uploadNamePlaceholder')}
-          value={uploadName}
-          onChange={(event) => setUploadName(event.target.value)}
-          maxLength={128}
-          allowClear
-          disabled={uploading}
-          style={{ marginBottom: 8 }}
-        />
-        <Input.TextArea
-          placeholder={t('campaigns:materials.captionPlaceholder')}
-          value={uploadCaption}
-          onChange={(event) => setUploadCaption(event.target.value)}
-          maxLength={1024}
-          autoSize={{ minRows: 1, maxRows: 3 }}
-          disabled={uploading}
-          style={{ marginBottom: 8 }}
-        />
-        <Upload.Dragger
-          multiple={false}
-          showUploadList={false}
-          disabled={uploading}
-          beforeUpload={(file) => {
-            if (file.size > MATERIAL_MAX_BYTES) {
-              toast.error(t('campaigns:materials.tooLarge'));
+        <Space direction="vertical" size={8} style={{ width: '100%' }}>
+          <Input
+            placeholder={t('campaigns:materials.uploadNamePlaceholder')}
+            value={uploadName}
+            onChange={(event) => setUploadName(event.target.value)}
+            maxLength={128}
+            allowClear
+            disabled={uploading}
+            style={{ maxWidth: 320 }}
+          />
+          <Input.TextArea
+            placeholder={t('campaigns:materials.captionPlaceholder')}
+            value={uploadCaption}
+            onChange={(event) => setUploadCaption(event.target.value)}
+            maxLength={1024}
+            autoSize={{ minRows: 1, maxRows: 3 }}
+            disabled={uploading}
+          />
+          <Upload.Dragger
+            multiple={false}
+            showUploadList={false}
+            disabled={uploading}
+            style={{ padding: '12px 0' }}
+            beforeUpload={(file) => {
+              if (file.size > MATERIAL_MAX_BYTES) {
+                toast.error(t('campaigns:materials.tooLarge'));
+                return Upload.LIST_IGNORE;
+              }
+              setPendingFile(file);
               return Upload.LIST_IGNORE;
-            }
-            setPendingFile(file);
-            return Upload.LIST_IGNORE;
-          }}
-        >
-          {uploading ? (
-            <>
-              <p className="ant-upload-drag-icon">
-                <Spin />
-              </p>
-              <p className="ant-upload-text">
-                {uploadBytes && uploadBytes.loaded < uploadBytes.total
-                  ? t('campaigns:materials.uploadProgress', {
-                      loaded: formatBytes(uploadBytes.loaded),
-                      total: formatBytes(uploadBytes.total),
-                    })
-                  : t('campaigns:materials.uploadSaving')}
-              </p>
-              <Progress
-                percent={uploadPercent ?? 0}
-                status="active"
-                style={{ maxWidth: 320, margin: '0 auto' }}
-              />
-            </>
-          ) : pendingFile ? (
-            <>
-              <p className="ant-upload-drag-icon">
-                <UploadOutlined />
-              </p>
-              <p className="ant-upload-text">
-                {t('campaigns:materials.selected', {
-                  name: pendingFile.name,
-                  size: formatBytes(pendingFile.size),
-                })}
-              </p>
-              <p className="ant-upload-hint">{t('campaigns:materials.reselectHint')}</p>
-            </>
-          ) : (
-            <>
-              <p className="ant-upload-drag-icon">
-                <InboxOutlined />
-              </p>
-              <p className="ant-upload-text">{t('campaigns:materials.uploadText')}</p>
-              <p className="ant-upload-hint">{t('campaigns:materials.uploadHint')}</p>
-            </>
-          )}
-        </Upload.Dragger>
-        <Button
-          type="primary"
-          block
-          icon={<UploadOutlined />}
-          loading={uploading}
-          disabled={!pendingFile || uploading}
-          onClick={() => void startUpload()}
-          style={{ marginTop: 8 }}
-        >
-          {t('campaigns:materials.uploadButton')}
-        </Button>
+            }}
+          >
+            {uploading ? (
+              <>
+                <p className="ant-upload-drag-icon">
+                  <Spin />
+                </p>
+                <p className="ant-upload-text">
+                  {uploadBytes && uploadBytes.loaded < uploadBytes.total
+                    ? t('campaigns:materials.uploadProgress', {
+                        loaded: formatBytes(uploadBytes.loaded),
+                        total: formatBytes(uploadBytes.total),
+                      })
+                    : t('campaigns:materials.uploadSaving')}
+                </p>
+                <Progress
+                  percent={uploadPercent ?? 0}
+                  status="active"
+                  style={{ maxWidth: 320, margin: '0 auto' }}
+                />
+              </>
+            ) : pendingFile ? (
+              <>
+                <p className="ant-upload-drag-icon">
+                  <UploadOutlined style={{ fontSize: 32 }} />
+                </p>
+                <p className="ant-upload-text">
+                  {t('campaigns:materials.selected', {
+                    name: pendingFile.name,
+                    size: formatBytes(pendingFile.size),
+                  })}
+                </p>
+                <p className="ant-upload-hint">{t('campaigns:materials.reselectHint')}</p>
+              </>
+            ) : (
+              <>
+                <p className="ant-upload-drag-icon">
+                  <InboxOutlined style={{ fontSize: 32 }} />
+                </p>
+                <p className="ant-upload-text">{t('campaigns:materials.uploadText')}</p>
+              </>
+            )}
+          </Upload.Dragger>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+            <span className="tg-muted" style={{ flex: 1 }}>
+              {t('campaigns:materials.uploadHint')}
+            </span>
+            <Button
+              type="primary"
+              icon={<UploadOutlined />}
+              loading={uploading}
+              disabled={!pendingFile || uploading}
+              onClick={() => void startUpload()}
+            >
+              {t('campaigns:materials.uploadButton')}
+            </Button>
+          </div>
+        </Space>
       </Card>
       <Table<MaterialOut>
         size="small"
