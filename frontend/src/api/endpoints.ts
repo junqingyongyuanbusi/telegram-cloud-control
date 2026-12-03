@@ -514,9 +514,12 @@ export const materialApi = {
   upload: (name: string, file: File, caption?: string) => {
     const form = new FormData();
     form.append('file', file);
+    if (caption) form.append('caption', caption);
     return api.post<MaterialOut>(
-      `/api/materials/upload?name=${encodeURIComponent(name)}${caption ? `&caption=${encodeURIComponent(caption)}` : ''}`,
+      `/api/materials/upload?name=${encodeURIComponent(name)}`,
       form,
+      // 图片/视频经跨境链路上传经常超过默认 30s，超时会在浏览器侧直接中止。
+      { timeoutMs: 300_000 },
     );
   },
   remove: (id: UUID) => api.del<OkResponse>(`/api/materials/${id}`),

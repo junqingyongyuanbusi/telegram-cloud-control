@@ -15,6 +15,7 @@ from fastapi import (
     APIRouter,
     Depends,
     File,
+    Form,
     HTTPException,
     Query,
     UploadFile,
@@ -221,7 +222,7 @@ async def import_materials(
 async def upload_material(
     name: str = Query(min_length=1, max_length=128, description="素材名"),
     file: UploadFile = File(description="媒体文件，最大 20MB"),
-    caption: Optional[str] = Query(default=None, max_length=4000, description="随媒体一起发送的文字"),
+    caption: Optional[str] = Form(default=None, max_length=4000, description="随媒体一起发送的文字"),
     session: AsyncSession = Depends(get_session),
     user: User = Depends(get_current_user),
 ) -> MaterialOut:
