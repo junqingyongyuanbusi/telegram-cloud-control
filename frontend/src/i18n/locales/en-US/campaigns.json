@@ -64,7 +64,7 @@
     "uploadTitle": "Upload Media Material (Photo / Video / File, max 20MB)",
     "uploadText": "Click or drag a file here to upload",
     "uploadHint": "The filename becomes the material name; the caption is sent with the media as one message",
-    "captionPlaceholder": "Caption (optional): sent together with the photo / video",
+    "captionPlaceholder": "Caption (optional, max 1024 chars): sent as one message with the photo / video",
     "importTitle": "Paste to Import Text Materials",
     "importPlaceholder": "Code / Telegram Message / 007456 / message text (a code line, then one or more message lines)",
     "importButton": "Import",

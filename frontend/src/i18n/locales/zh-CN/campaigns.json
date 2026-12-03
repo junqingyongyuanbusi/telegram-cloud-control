@@ -64,7 +64,7 @@
     "uploadTitle": "上传媒体素材（图片 / 视频 / 文件，最大 20MB）",
     "uploadText": "点击或拖拽文件到这里上传",
     "uploadHint": "素材名取文件名；配文和图片会作为同一条消息发出",
-    "captionPlaceholder": "配文（可选）：填写后与图片 / 视频一起发送",
+    "captionPlaceholder": "配文（可选，最多 1024 字）：与图片 / 视频作为同一条消息发送",
     "importTitle": "粘贴导入文字素材",
     "importPlaceholder": "Code / Telegram Message / 007456 / 消息内容（编码一行，消息可多行）",
     "importButton": "导入",

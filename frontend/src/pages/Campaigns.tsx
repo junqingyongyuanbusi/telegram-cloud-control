@@ -474,6 +474,7 @@ function MaterialsTab() {
           placeholder={t('campaigns:materials.captionPlaceholder')}
           value={uploadCaption}
           onChange={(event) => setUploadCaption(event.target.value)}
+          maxLength={1024}
           autoSize={{ minRows: 1, maxRows: 3 }}
           style={{ marginBottom: 8 }}
         />
