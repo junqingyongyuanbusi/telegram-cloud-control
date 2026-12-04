@@ -337,7 +337,7 @@ class AccountSnapshot:
     session_string: Optional[str] = None
     proxy: Optional[ProxyConfig] = None
     proxy_error: str = ""
-    # 设备指纹：每个号一套（导入时随机写入），空值表示回退到全局默认
+    # 设备指纹：每个号一套（导入时随机写入）；空值时按账号 id 确定性补，不用全局默认
     device_model: str = ""
     system_version: str = ""
     app_version: str = ""
@@ -448,6 +448,19 @@ async def persist_identity(
 ) -> None:
     """连接成功 / 登录成功后回填身份：用户 ID、用户名、展示名、状态、号龄、对齐的客户端平台。"""
     now = datetime.now(tz=timezone.utc)
+    if not account.device_model or not account.app_version:
+        # 老号 / 手工登录号没写过指纹：按账号 id 确定性补一套并落库，
+        # 之后每次连接都用这一套，不再每次重连随机换设备。
+        from app.services.official import official_client_for
+
+        identity = official_client_for(str(account.id), prefer=account.client_kind or None)
+        account.device_model = identity.device_model
+        account.system_version = identity.system_version
+        account.app_version = identity.app_version
+        account.lang_pack = identity.lang_pack
+        account.client_kind = account.client_kind or identity.lang_pack
+        if not account.lang_code:
+            account.lang_code = identity.system_lang_code.split("-")[0].lower()
     if client_kind and not account.client_kind:
         # 连上以后把实际使用的官方客户端平台写回，页面就不再显示「未对齐」
         account.client_kind = client_kind
@@ -603,9 +616,10 @@ class AccountConnection:
                 "lang_pack": snapshot.lang_pack,
             }
         try:
-            from app.services.official import pick_official_client
+            from app.services.official import official_client_for
 
-            client = pick_official_client(prefer=snapshot.client_kind or None)
+            # 按账号 id 确定性取，同一个号每次重连都是同一台设备
+            client = official_client_for(str(snapshot.id), prefer=snapshot.client_kind or None)
             return {
                 "device_model": client.device_model,
                 "system_version": client.system_version,

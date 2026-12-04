@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 from dataclasses import dataclass
 from typing import Any, Optional
@@ -64,6 +65,17 @@ def pick_official_client(rng: Any = None, *, prefer: Optional[str] = None) -> Of
     import random
 
     return random.choice(pool)
+
+
+def official_client_for(seed: str, *, prefer: Optional[str] = None) -> OfficialClient:
+    """按稳定种子取一个官方身份，同一个号永远得到同一套设备指纹。
+
+    连接时不能用 random：库里没写指纹的号每次重连会换一台设备，在服务端看就是
+    「同一个账号在多台设备间来回切换」。种子传 tg_accounts.id 即可。
+    """
+    pool = [client for client in OFFICIAL_CLIENTS if prefer is None or client.lang_pack == prefer] or list(OFFICIAL_CLIENTS)
+    digest = hashlib.sha256(seed.encode("utf-8")).digest()
+    return pool[int.from_bytes(digest[:8], "big") % len(pool)]
 
 
 #: 从服务端 config 里提取的限制键（前缀匹配）：flood / 群上限 / 时限
@@ -214,6 +226,7 @@ __all__ = [
     "extract_dc_options",
     "extract_official_limits",
     "merge_limits",
+    "official_client_for",
     "pick_official_client",
     "summarize_limits",
 ]

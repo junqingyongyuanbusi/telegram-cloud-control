@@ -61,6 +61,30 @@ def delivery_label(sent: Any) -> str:
     return _DELIVERY_LABELS.get(name, name or "未知方式")
 
 
+def _login_identity(account: TgAccount) -> dict[str, str]:
+    """登录临时客户端用的设备指纹，必须和后续 worker 连接一致。
+
+    库里没指纹时按账号 id 从官方客户端表确定性取一个：不能随机，也不能用全局默认，
+    否则登录时是一台设备、上线后又变成另一台。
+    """
+    if account.device_model and account.app_version:
+        return {
+            "device_model": account.device_model,
+            "system_version": account.system_version or "",
+            "app_version": account.app_version,
+            "lang_code": account.lang_code or "en",
+        }
+    from app.services.official import official_client_for
+
+    client = official_client_for(str(account.id), prefer=account.client_kind or None)
+    return {
+        "device_model": client.device_model,
+        "system_version": client.system_version,
+        "app_version": client.app_version,
+        "lang_code": client.system_lang_code.split("-")[0].lower() or "en",
+    }
+
+
 def build_login_client(*, account: TgAccount, session_string: str = "") -> TelegramClient:
     """登录用临时客户端：套用该号的代理与设备参数，会话串可来自 Redis 临时态。"""
     if not settings.telegram_api_id or not settings.telegram_api_hash:
@@ -69,15 +93,17 @@ def build_login_client(*, account: TgAccount, session_string: str = "") -> Teleg
         )
     proxy = build_proxy_config(account.proxy)
     proxy_arg = telethon_proxy_argument(proxy) if proxy is not None else None
+    identity = _login_identity(account)
     return TelegramClient(
         StringSession(session_string or ""),
         settings.telegram_api_id,
         settings.telegram_api_hash,
         connection=connection_class_for(proxy),
         proxy=proxy_arg,
-        device_model=settings.telegram_device_model,
-        system_version=settings.telegram_system_version,
-        app_version=settings.telegram_app_version,
+        device_model=identity["device_model"],
+        system_version=identity["system_version"],
+        app_version=identity["app_version"],
+        lang_code=identity["lang_code"],
         timeout=15,
         request_retries=3,
         connection_retries=3,

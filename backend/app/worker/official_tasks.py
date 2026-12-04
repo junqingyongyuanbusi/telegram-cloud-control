@@ -193,11 +193,11 @@ class OfficialTasksMixin:
         limits = extract_official_limits(app_config)
         account.official_limits = limits
         account.official_synced_at = _now()
-        # 客户端身份：库里没写过就按官方表补一个，后续所有连接都用它
+        # 客户端身份：库里没写过就按账号 id 确定性补一个，后续所有连接都用它
         if not account.device_model or not account.app_version:
-            from app.services.official import pick_official_client
+            from app.services.official import official_client_for
 
-            identity = pick_official_client()
+            identity = official_client_for(str(account.id), prefer=account.client_kind or None)
             account.device_model = identity.device_model
             account.system_version = identity.system_version
             account.app_version = identity.app_version
