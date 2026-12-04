@@ -1059,7 +1059,9 @@ class CampaignTasksMixin:
                             "error": "已提交入群申请，等待管理员通过",
                         }
                     )
-                    await self._remember_target_status(session, account, raw, entity, exc)
+                    await self._remember_target_status(
+                        session, account, raw, getattr(exc, "chat", None) or entity, exc
+                    )
                 else:
                     failed += 1
                     error = exc.error if isinstance(exc, TaskFailure) else describe_exception(exc)
@@ -1505,6 +1507,7 @@ class CampaignTasksMixin:
                         progress_made=index > start_index,
                     ) from exc
                 await self._apply_status(session, account, exc)
+                await self._remember_target_status(session, account, target, None, exc)
                 results.append({"target": target, "joined": False, "error": describe_exception(exc)})
                 if joined == 0 and len(results) == len(raw_targets):
                     raise self._failure(exc, "加群失败") from exc
@@ -1600,6 +1603,14 @@ class CampaignTasksMixin:
         if invite_hash:
             try:
                 updates = await client(functions.messages.ImportChatInviteRequest(hash=invite_hash))
+            except InviteRequestSentError as exc:
+                # 审核制群：申请已提交，但调用方拿到 chat 才能把「待审批」写进群档案
+                try:
+                    checked = await client(functions.messages.CheckChatInviteRequest(hash=invite_hash))
+                except Exception:  # noqa: BLE001 - 拿不到实体只影响档案，不影响任务结果
+                    checked = None
+                exc.chat = getattr(checked, "chat", None)  # type: ignore[attr-defined]
+                raise
             except UserAlreadyParticipantError:
                 # 已在群里：CheckChatInvite 返回 ChatInviteAlready，里面带着 chat
                 checked = await client(functions.messages.CheckChatInviteRequest(hash=invite_hash))
@@ -1622,6 +1633,10 @@ class CampaignTasksMixin:
             )
         try:
             await client(functions.channels.JoinChannelRequest(channel=chat))
+        except InviteRequestSentError as exc:
+            # 公开群开了入群审核：chat 已经解析出来了，带给调用方写档案
+            exc.chat = chat  # type: ignore[attr-defined]
+            raise
         except UserAlreadyParticipantError:
             return chat, "username", True
         return chat, "username", False
@@ -1760,6 +1775,9 @@ class CampaignTasksMixin:
                 # 审核制群：申请已提交，管理员放行前发不了，跳过发送
                 pending += 1
                 item.update({"pending_approval": True, "detail": describe_exception(exc)})
+                await self._remember_target_status(
+                    session, account, target, getattr(exc, "chat", None), exc
+                )
                 done.add(target)
                 results.append(item)
                 processed_in_run += 1
@@ -1794,6 +1812,7 @@ class CampaignTasksMixin:
                         progress_made=processed_in_run > 0 or joined + already > 0,
                     ) from exc
                 await self._apply_status(session, account, exc)
+                await self._remember_target_status(session, account, target, None, exc)
                 item["error"] = describe_exception(exc)
                 results.append(item)
                 processed_in_run += 1

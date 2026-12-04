@@ -20,6 +20,7 @@ import unittest
 from datetime import datetime, timezone
 from unittest.mock import AsyncMock, patch
 
+from telethon import functions
 from telethon.errors import (
     ChatAdminRequiredError,
     ChatWriteForbiddenError,
@@ -272,3 +273,34 @@ class RememberTargetStatusTests(unittest.IsolatedAsyncioTestCase):
             session, self.account, "@someone", None, ChatWriteForbiddenError(request=None)
         )
         self.assertNotIn("INSERT INTO group_profiles", "\n".join(session.sql))
+
+
+class JoinApprovalChatTests(unittest.IsolatedAsyncioTestCase):
+    """加群被判「需审批」时，把已解析的群实体带在异常上，档案才写得了 pending。"""
+
+    def setUp(self) -> None:
+        self.harness = _Harness(_ScriptedClient())
+
+    async def test_username_join_request_carries_resolved_chat(self) -> None:
+        chat = _channel()
+
+        async def call(request):
+            if isinstance(request, functions.contacts.ResolveUsernameRequest):
+                return types.SimpleNamespace(chats=[chat], users=[])
+            raise InviteRequestSentError(request=None)
+
+        with self.assertRaises(InviteRequestSentError) as ctx:
+            await self.harness.runner._join_target_for_pipeline(call, "@NeedsApproval")
+        self.assertIs(getattr(ctx.exception, "chat", None), chat)
+
+    async def test_invite_link_join_request_peeks_chat(self) -> None:
+        chat = _channel()
+
+        async def call(request):
+            if isinstance(request, functions.messages.CheckChatInviteRequest):
+                return types.SimpleNamespace(chat=chat)
+            raise InviteRequestSentError(request=None)
+
+        with self.assertRaises(InviteRequestSentError) as ctx:
+            await self.harness.runner._join_target_for_pipeline(call, "https://t.me/+AbCdEf123")
+        self.assertIs(getattr(ctx.exception, "chat", None), chat)
