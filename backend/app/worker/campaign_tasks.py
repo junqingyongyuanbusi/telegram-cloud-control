@@ -31,6 +31,7 @@ from telethon.errors import (
 )
 from telethon.tl import types as tl_types
 from sqlalchemy import Integer, func, select, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from app.config import settings
 from app.core.batches import is_batch_cancelled
@@ -568,39 +569,44 @@ class CampaignTasksMixin:
         # 转发模式：把某个群/频道里的某条消息原样转过来，可选隐藏原来源
         forward_chat = payload.get("forward_from_chat_id")
         forward_message = payload.get("forward_from_message_id")
-        if forward_chat is not None and forward_message is not None:
-            sent = await client.forward_messages(
-                entity,
-                messages=int(forward_message),
-                from_peer=int(forward_chat),
-                # 彩虹那类工具叫「隐藏转发频道」：转发后不显示原频道署名
-                drop_author=bool(payload.get("drop_author", False)),
-            )
-            text = text or f"[转发 {forward_chat}#{forward_message}]"
-        elif payload.get("contact_phone"):
-            # 名片：把联系人信息作为 vCard 发出去（加好友/引荐场景）
-            contact = functions.messages.InputMediaContact(
-                phone_number=str(payload["contact_phone"]),
-                first_name=str(payload.get("contact_first_name") or ""),
-                last_name=str(payload.get("contact_last_name") or ""),
-                vcard="",
-            )
-            sent = await client(
-                functions.messages.SendMediaRequest(
-                    peer=entity, media=contact, message=text or "", random_id=utils.get_random_long()
+        try:
+            if forward_chat is not None and forward_message is not None:
+                sent = await client.forward_messages(
+                    entity,
+                    messages=int(forward_message),
+                    from_peer=int(forward_chat),
+                    # 彩虹那类工具叫「隐藏转发频道」：转发后不显示原频道署名
+                    drop_author=bool(payload.get("drop_author", False)),
                 )
-            )
-        elif material is not None and getattr(material, "kind", None) != MaterialKind.text:
-            path = self._material_path(material)
-            kwargs: dict[str, Any] = {"caption": text or None}
-            if material.kind == MaterialKind.document:
-                kwargs["force_document"] = True
-            if material.kind == MaterialKind.photo and parse_mode:
-                kwargs["parse_mode"] = parse_mode
-            sent = await client.send_file(entity, path, reply_to=reply_to, **kwargs)
-            text = text or f"[{MATERIAL_KIND_LABELS.get(material.kind.value, material.kind.value)}]"
-        else:
-            sent = await client.send_message(entity, text, reply_to=reply_to, parse_mode=parse_mode)
+                text = text or f"[转发 {forward_chat}#{forward_message}]"
+            elif payload.get("contact_phone"):
+                # 名片：把联系人信息作为 vCard 发出去（加好友/引荐场景）
+                contact = functions.messages.InputMediaContact(
+                    phone_number=str(payload["contact_phone"]),
+                    first_name=str(payload.get("contact_first_name") or ""),
+                    last_name=str(payload.get("contact_last_name") or ""),
+                    vcard="",
+                )
+                sent = await client(
+                    functions.messages.SendMediaRequest(
+                        peer=entity, media=contact, message=text or "", random_id=utils.get_random_long()
+                    )
+                )
+            elif material is not None and getattr(material, "kind", None) != MaterialKind.text:
+                path = self._material_path(material)
+                kwargs: dict[str, Any] = {"caption": text or None}
+                if material.kind == MaterialKind.document:
+                    kwargs["force_document"] = True
+                if material.kind == MaterialKind.photo and parse_mode:
+                    kwargs["parse_mode"] = parse_mode
+                sent = await client.send_file(entity, path, reply_to=reply_to, **kwargs)
+                text = text or f"[{MATERIAL_KIND_LABELS.get(material.kind.value, material.kind.value)}]"
+            else:
+                sent = await client.send_message(entity, text, reply_to=reply_to, parse_mode=parse_mode)
+        except Exception as exc:  # noqa: BLE001 - 先记群档案再原样抛出，由调用方决定重试
+            await self._remember_post_status(session, account, entity, ok=False, exc=exc)
+            raise
+        await self._remember_post_status(session, account, entity, ok=True)
         await self._record_campaign_sent(session, task, account, entity, text, sent)
         # 每发出一条就记一个额度：吵群/拟人这类高频动作会很快撞到当日上限
         await self._throttle_record(account, task, cost=1)
@@ -1052,7 +1058,6 @@ class CampaignTasksMixin:
                     failures.append(result)
                     results.append(result)
                     await self._note_account_status(session, account, exc)
-                    await self._mark_target_unreachable(session, account, raw, entity, exc)
             else:
                 sent += 1
                 link = _message_link(entity, sent_msg)
@@ -1109,42 +1114,85 @@ class CampaignTasksMixin:
             )
         return str(path)
 
-    async def _mark_target_unreachable(
-        self, session: Any, account: TgAccount, target: str, entity: Any, exc: BaseException
-    ) -> None:
-        """发送失败说明「这个号在这个群发不了」时，把会话标成不可发言（can_send=False）。
+    #: 发送失败能确定「这个号在这个群发不了」的错误特征。账号级错误是 PeerFlood 一类，
+    #: 不在这个列表里，所以不会连累具体某个群。
+    _POST_FORBIDDEN_HINTS = (
+        "ChatWriteForbiddenError",
+        "UserNotParticipantError",
+        "ChannelPrivateError",
+        "没有在该会话发言的权限",
+    )
 
-        只认会话级错误：被禁言 / 已被移出 / 群变私有。账号级错误（PeerFlood、全局限制）
-        不该连累某个具体的群。标下来之后，覆盖预览和轮询分配就不会再把这个群派给这个号，
-        少一次必败的尝试；真正重新同步会话时这个值会被刷回来。
+    async def _remember_post_status(
+        self,
+        session: Any,
+        account: TgAccount,
+        entity: Any,
+        *,
+        ok: bool,
+        exc: BaseException | None = None,
+    ) -> None:
+        """把这次发送的结果写回群档案的发言状态和会话的 can_send。
+
+        群档案是一号一群一行，`send_permission` 记的就是这个号在这个群能不能说话：
+        发出去了就是 open，被禁言 / 被移出 / 群变私有就是 restricted。写回之后，
+        找群列表、群发选群、覆盖预览都读同一份状态，不用等下一次会话同步。
+        只认会话级错误，限流和账号级错误不改档案；回写失败只记日志，不改变发送结果。
         """
-        text = describe_exception(exc)
-        if not any(
-            hint in text
-            for hint in ("ChatWriteForbiddenError", "UserNotParticipantError", "ChannelPrivateError", "没有在该会话发言的权限")
-        ):
+        if not isinstance(entity, (tl_types.Chat, tl_types.Channel)):
             return
-        raw = (target or "").strip()
-        chat_id = getattr(entity, "id", None) if entity is not None else None
-        if chat_id:
-            clause = Dialog.tg_chat_id == int(chat_id)
-        elif raw.startswith("@"):
-            clause = Dialog.username == raw.lstrip("@")
-        elif raw.lstrip("-").isdigit():
-            clause = Dialog.tg_chat_id == int(raw)
-        else:
+        if not ok and not any(hint in describe_exception(exc) for hint in self._POST_FORBIDDEN_HINTS):
             return
         try:
-            await session.execute(
-                update(Dialog).where(clause, Dialog.account_id == account.id).values(can_send=False)
+            chat_id = utils.get_peer_id(entity, add_mark=False)
+        except TypeError:
+            chat_id = getattr(entity, "id", None)
+        if chat_id is None:
+            return
+        chat_id = int(chat_id)
+        if isinstance(entity, tl_types.Chat):
+            kind = "chat"
+        elif getattr(entity, "megagroup", False):
+            kind = "megagroup"
+        else:
+            kind = "channel"
+        status = "open" if ok else "restricted"
+        now = datetime.now(timezone.utc)
+        try:
+            stmt = pg_insert(GroupProfile).values(
+                account_id=account.id,
+                tg_chat_id=chat_id,
+                title=str(getattr(entity, "title", "") or "")[:255],
+                username=getattr(entity, "username", None),
+                kind=kind,
+                send_permission=status,
+                last_verified_at=now,
+                source="message",
             )
-        except Exception as exc2:  # noqa: BLE001 - 回写失败不该把发送失败变成任务异常
+            stmt = stmt.on_conflict_do_update(
+                index_elements=["account_id", "tg_chat_id"],
+                set_={"send_permission": status, "last_verified_at": now},
+            )
+            await session.execute(stmt)
+            # 会话表的 tg_chat_id 历史上混入了带标记的负数，三种写法都匹配一遍
+            dialog_ids = {chat_id, -chat_id, -1000000000000 - chat_id}
+            # 只翻状态不一致的行，避免每次发送都写一条无变化的 UPDATE
+            await session.execute(
+                update(Dialog)
+                .where(
+                    Dialog.account_id == account.id,
+                    Dialog.tg_chat_id.in_(dialog_ids),
+                    Dialog.can_send.is_(not ok),
+                )
+                .values(can_send=ok)
+            )
+        except Exception as exc2:  # noqa: BLE001 - 回写失败不该把发送结果变成任务异常
             self.log.warning(
-                "回写会话可发言状态失败",
+                "回写群档案发言状态失败",
                 extra={
                     "worker_id": self.worker.worker_id,
                     "account_id": str(account.id),
-                    "target": raw,
+                    "tg_chat_id": chat_id,
                     "error": str(exc2)[:200],
                 },
             )

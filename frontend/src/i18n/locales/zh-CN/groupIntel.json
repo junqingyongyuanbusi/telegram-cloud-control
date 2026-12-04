@@ -32,6 +32,7 @@
     },
     "sources": {
       "join_event": "入群事件",
+      "message": "群内发言",
       "profile_sync": "资料同步",
       "precise_search": "精准检索",
       "import": "导入",

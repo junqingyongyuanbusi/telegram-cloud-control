@@ -32,6 +32,7 @@
     },
     "sources": {
       "join_event": "Join event",
+      "message": "Group message",
       "profile_sync": "Profile sync",
       "precise_search": "Precision search",
       "import": "Import",
