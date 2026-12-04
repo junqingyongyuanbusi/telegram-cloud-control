@@ -48,18 +48,29 @@ def _channel(chat_id: int = 424242, title: str = "可发言群") -> tl_types.Cha
     )
 
 
+class _Result:
+    def __init__(self, rowcount: int = 1, row: object = None) -> None:
+        self.rowcount = rowcount
+        self._row = row
+
+    def first(self) -> object:
+        return self._row
+
+
 class _RecordingSession:
     """记录执行过的 SQL，按编译后的文本断言；fail=True 时模拟数据库不可用。"""
 
-    def __init__(self, fail: bool = False) -> None:
+    def __init__(self, fail: bool = False, row: object = None, rowcount: int = 1) -> None:
         self.sql: list[str] = []
         self.fail = fail
+        self.row = row
+        self.rowcount = rowcount
 
-    async def execute(self, stmt: object) -> types.SimpleNamespace:
+    async def execute(self, stmt: object) -> _Result:
         if self.fail:
             raise RuntimeError("db down")
         self.sql.append(str(stmt.compile(compile_kwargs={"literal_binds": True})))  # type: ignore[attr-defined]
-        return types.SimpleNamespace(rowcount=1)
+        return _Result(rowcount=self.rowcount, row=self.row)
 
 
 class RememberPostStatusTests(unittest.IsolatedAsyncioTestCase):
@@ -232,3 +243,32 @@ class RememberTargetStatusTests(unittest.IsolatedAsyncioTestCase):
         joined = "\n".join(session.sql)
         self.assertIn("INSERT INTO group_profiles", joined)
         self.assertIn("'restricted'", joined)
+
+    async def test_pending_does_not_downgrade_restricted(self) -> None:
+        session = _RecordingSession()
+        await self.harness.runner._remember_target_status(
+            session, self.account, "@x_group", None, InviteRequestSentError(request=None)
+        )
+        joined = "\n".join(session.sql)
+        self.assertIn("group_profiles.send_permission IS DISTINCT FROM 'restricted'", joined)
+
+    async def test_missing_profile_is_created_from_dialog(self) -> None:
+        """档案没有行时用会话表里的真实 chat_id 补一条，档案页才看得到失败状态。"""
+        dialog = types.SimpleNamespace(tg_chat_id=-1001234567890, title="失败群", kind="group")
+        session = _RecordingSession(row=dialog, rowcount=0)
+        await self.harness.runner._remember_target_status(
+            session, self.account, "@FailedGroup", None, ChatAdminRequiredError(request=None)
+        )
+        joined = "\n".join(session.sql)
+        self.assertIn("INSERT INTO group_profiles", joined)
+        self.assertIn("'restricted'", joined)
+        self.assertIn("1234567890", joined)
+        self.assertIn("'FailedGroup'", joined)
+
+    async def test_private_dialog_is_not_created_as_group(self) -> None:
+        dialog = types.SimpleNamespace(tg_chat_id=555, title="私聊", kind="private")
+        session = _RecordingSession(row=dialog, rowcount=0)
+        await self.harness.runner._remember_target_status(
+            session, self.account, "@someone", None, ChatWriteForbiddenError(request=None)
+        )
+        self.assertNotIn("INSERT INTO group_profiles", "\n".join(session.sql))

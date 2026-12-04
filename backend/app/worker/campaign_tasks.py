@@ -1233,8 +1233,9 @@ class CampaignTasksMixin:
         """实体都拿不到时（解析失败、加群被拒、待审批）也把状态写回档案。
 
         这些错误发生在发送口之前，`_remember_post_status` 没有实体可写，只能按
-        任务里的 @username 或数字 id 更新已有的档案行和会话行。只更新不新建，
-        避免从一条失败记录凭空造出群档案。
+        任务里的 @username 或数字 id 找已有的档案行。会话表里通常有这个群的真实
+        chat_id 和标题，档案还没有时用它补一条最小档案，否则档案页永远看不到
+        这个群的失败状态。
         """
         if isinstance(entity, (tl_types.Chat, tl_types.Channel)):
             await self._remember_post_status(session, account, entity, ok=False, exc=exc)
@@ -1250,24 +1251,33 @@ class CampaignTasksMixin:
             profile_clause = func.lower(GroupProfile.username) == name
             dialog_clause = func.lower(Dialog.username) == name
         elif target.lstrip("-").isdigit():
-            chat_id = int(target)
-            if chat_id < 0:
-                chat_id = -chat_id - 1000000000000 if chat_id < -1000000000000 else -chat_id
+            chat_id = self._positive_chat_id(target)
+            if chat_id is None:
+                return
             profile_clause = GroupProfile.tg_chat_id == chat_id
             dialog_clause = Dialog.tg_chat_id.in_({chat_id, -chat_id, -1000000000000 - chat_id})
         else:
             return
         now = datetime.now(timezone.utc)
         try:
-            await session.execute(
-                update(GroupProfile)
-                .where(
-                    GroupProfile.account_id == account.id,
-                    profile_clause,
-                    GroupProfile.send_permission.is_distinct_from(status),
+            dialog = (
+                await session.execute(
+                    select(Dialog.tg_chat_id, Dialog.title, Dialog.kind)
+                    .where(Dialog.account_id == account.id, dialog_clause)
+                    .limit(1)
                 )
-                .values(send_permission=status, last_verified_at=now)
+            ).first()
+            updated = await self._update_profile_status(
+                session, account, profile_clause, status, now
             )
+            if not updated and dialog is not None:
+                chat_id = self._positive_chat_id(dialog.tg_chat_id)
+                if chat_id is not None:
+                    updated = await self._update_profile_status(
+                        session, account, GroupProfile.tg_chat_id == chat_id, status, now
+                    )
+            if not updated and dialog is not None:
+                await self._insert_failed_profile(session, account, target, dialog, status, now)
             await session.execute(
                 update(Dialog)
                 .where(Dialog.account_id == account.id, dialog_clause, Dialog.can_send.is_(True))
@@ -1283,6 +1293,66 @@ class CampaignTasksMixin:
                     "error": str(exc2)[:200],
                 },
             )
+
+    async def _update_profile_status(
+        self,
+        session: Any,
+        account: TgAccount,
+        clause: Any,
+        status: str,
+        now: datetime,
+    ) -> bool:
+        """按条件更新档案状态，返回是否命中了行。"""
+        stmt = update(GroupProfile).where(GroupProfile.account_id == account.id, clause)
+        if status == "pending":
+            # 已经确认禁言的群不因为一条待审批申请被降级
+            stmt = stmt.where(GroupProfile.send_permission.is_distinct_from("restricted"))
+        result = await session.execute(
+            stmt.values(send_permission=status, last_verified_at=now)
+        )
+        return bool(getattr(result, "rowcount", 0))
+
+    async def _insert_failed_profile(
+        self,
+        session: Any,
+        account: TgAccount,
+        target: str,
+        dialog: Any,
+        status: str,
+        now: datetime,
+    ) -> None:
+        """会话表里有这个群、档案却没有时补一条最小档案（标题、用户名、状态）。"""
+        chat_id = self._positive_chat_id(dialog.tg_chat_id)
+        if chat_id is None:
+            return
+        if getattr(dialog.kind, "value", dialog.kind) != "group":
+            return
+        name = target.lstrip("@") if target.startswith("@") else None
+        await session.execute(
+            pg_insert(GroupProfile)
+            .values(
+                account_id=account.id,
+                tg_chat_id=chat_id,
+                title=str(dialog.title or target or name or str(chat_id))[:255],
+                username=name,
+                kind="group",
+                send_permission=status,
+                last_verified_at=now,
+                source="message",
+            )
+            .on_conflict_do_nothing(index_elements=["account_id", "tg_chat_id"])
+        )
+
+    @staticmethod
+    def _positive_chat_id(value: Any) -> Optional[int]:
+        """频道/群的带标记 id（-100…、-…）统一成正数，与档案表口径一致。"""
+        try:
+            chat_id = int(value)
+        except (TypeError, ValueError):
+            return None
+        if chat_id < 0:
+            chat_id = -chat_id - 1000000000000 if chat_id < -1000000000000 else -chat_id
+        return chat_id
 
     # ---------------- 加群 / 退群 / 强拉 ----------------
 
