@@ -5,9 +5,10 @@
 这些行在消息记录里有直链信息，在群档案里有语言，对回去就能补。
 
 默认 dry-run，只打印会改多少行、缺多少；加 ``--apply`` 才真正调飞书批量更新。
+放在 ``app/scripts`` 是因为镜像只 COPY 了 ``app``；在 worker 容器里跑：
 
-    backend/.venv/bin/python scripts/backfill_feishu_language.py --dry-run
-    backend/.venv/bin/python scripts/backfill_feishu_language.py --apply --limit 500
+    docker exec tgcc-worker-1 python -m app.scripts.backfill_feishu_language --dry-run
+    docker exec tgcc-worker-1 python -m app.scripts.backfill_feishu_language --apply
 
 只读数据库；只改飞书表格「国家/地区」列为空的行，已经填了国家名的行不动。
 """
@@ -16,21 +17,17 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import sys
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
+from sqlalchemy import select
 
-from sqlalchemy import select  # noqa: E402
+from app.db import SessionFactory
+from app.models import Dialog, GroupProfile, Message
+from app.models.enums import MessageDirection
+from app.services import feishu_bitable
 
-from app.db import SessionFactory  # noqa: E402
-from app.models import Dialog, GroupProfile, Message  # noqa: E402
-from app.services import feishu_bitable  # noqa: E402
-
-DEFAULT_SINCE_DAYS = 400
+# 表格里最早的行是 12 月初；只有我们发出去的素材群发消息才会进表
+DEFAULT_SINCE_DAYS = 60
 _BATCH = 500
 
 
@@ -51,7 +48,11 @@ async def link_language_pairs(since: datetime, limit: int) -> list[tuple[str, st
                 await session.execute(
                     select(Message.tg_message_id, Dialog.tg_chat_id)
                     .join(Dialog, Dialog.id == Message.dialog_id)
-                    .where(Message.tg_message_id.is_not(None), Message.created_at >= since)
+                    .where(
+                        Message.tg_message_id.is_not(None),
+                        Message.created_at >= since,
+                        Message.direction == MessageDirection.outgoing,
+                    )
                     .order_by(Message.created_at.desc())
                     .offset(offset)
                     .limit(_BATCH)

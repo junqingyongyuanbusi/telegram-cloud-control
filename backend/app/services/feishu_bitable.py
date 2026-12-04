@@ -27,7 +27,7 @@ _token_cache: dict[str, Any] = {"app_id": "", "token": "", "expires_at": 0.0}
 #: wiki token → bitable app_token
 _app_token_cache: dict[str, str] = {}
 #: app_token → (读到的时刻, {列名: 列类型})
-_fields_cache: dict[str, tuple[float, dict[str, int]]]
+_fields_cache: dict[str, tuple[float, dict[str, int]]] = {}
 
 
 def enabled() -> bool:
