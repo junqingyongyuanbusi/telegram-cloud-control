@@ -3,10 +3,11 @@
 验证发送链路把「这个号在这个群能不能说话」落到 group_profiles.send_permission
 和 dialogs.can_send：
 1. 发送成功 → 档案 open、会话 can_send=True；
-2. 被禁言 / 被移出 / 群变私有 → 档案 restricted、会话 can_send=False；
-3. 限流（FloodWait）和账号级错误不改群档案；
+2. 被禁言 / 被移出 / 群变私有 / 需要管理员 / 付费群 / 话题关闭 → restricted；
+3. 入群申请等审批 → pending；限流和账号级错误不改群档案；
 4. 私聊目标（User）不写群档案；
-5. 回写本身失败不影响发送结果。
+5. 解析/加群阶段失败、拿不到实体时也能按 @username 或 id 更新已有档案；
+6. 回写本身失败不影响发送结果。
 
 运行：
     cd backend && .venv/bin/python -m unittest tests/test_post_status.py
@@ -19,11 +20,18 @@ import unittest
 from datetime import datetime, timezone
 from unittest.mock import AsyncMock, patch
 
-from telethon.errors import ChatWriteForbiddenError, FloodWaitError
+from telethon.errors import (
+    ChatAdminRequiredError,
+    ChatWriteForbiddenError,
+    FloodWaitError,
+    InviteRequestSentError,
+    UserBannedInChannelError,
+)
 from telethon.tl import types as tl_types
 
 from app.models import TaskType
 from app.worker import campaign_tasks as campaign_mod
+from app.worker.telethon_account import TaskFailure
 
 from tests.test_flood_wait_behavior import _Harness, _ScriptedClient, _make_account, _make_task
 
@@ -146,3 +154,81 @@ class SendOneHookTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("'open'", joined)
         self.assertIn("can_send=true", joined)
         self.assertEqual(client.sent, [(f"@{entity.username}", "hi")])
+
+
+class StatusClassificationTests(unittest.TestCase):
+    """失败原因决定写哪个状态；账号级错误和限流不能连累群档案。"""
+
+    def setUp(self) -> None:
+        self.runner = _Harness(_ScriptedClient()).runner
+
+    def test_group_level_errors_are_restricted(self) -> None:
+        cases = [
+            ChatAdminRequiredError(request=None),
+            RuntimeError("ForbiddenError: ALLOW_PAYMENT_REQUIRED_2"),
+            RuntimeError("RPCError 400: TOPIC_CLOSED"),
+            TaskFailure("入群验证未通过，已跳过发送"),
+        ]
+        for exc in cases:
+            with self.subTest(exc=type(exc).__name__):
+                self.assertEqual(self.runner._post_status_for_error(exc), "restricted")
+
+    def test_invite_pending_is_pending_not_restricted(self) -> None:
+        self.assertEqual(
+            self.runner._post_status_for_error(InviteRequestSentError(request=None)), "pending"
+        )
+
+    def test_account_level_errors_are_ignored(self) -> None:
+        self.assertIsNone(self.runner._post_status_for_error(UserBannedInChannelError(request=None)))
+        self.assertIsNone(self.runner._post_status_for_error(FloodWaitError(request=None, capture=30)))
+        self.assertIsNone(self.runner._post_status_for_error(None))
+
+
+class RememberTargetStatusTests(unittest.IsolatedAsyncioTestCase):
+    """解析/加群阶段失败拿不到实体时，也要按目标标识更新已有档案。"""
+
+    def setUp(self) -> None:
+        self.harness = _Harness(_ScriptedClient())
+        self.account = _make_account()
+
+    async def test_username_target_updates_existing_profile_and_dialog(self) -> None:
+        session = _RecordingSession()
+        await self.harness.runner._remember_target_status(
+            session, self.account, "@CosmosAirdrops", None, InviteRequestSentError(request=None)
+        )
+        joined = "\n".join(session.sql)
+        self.assertIn("UPDATE group_profiles", joined)
+        self.assertIn("'pending'", joined)
+        self.assertIn("lower(group_profiles.username) = 'cosmosairdrops'", joined)
+        self.assertIn("UPDATE dialogs", joined)
+        self.assertIn("lower(dialogs.username) = 'cosmosairdrops'", joined)
+        self.assertIn("can_send=false", joined)
+
+    async def test_numeric_target_updates_by_positive_id(self) -> None:
+        session = _RecordingSession()
+        await self.harness.runner._remember_target_status(
+            session,
+            self.account,
+            "-1001234567890",
+            None,
+            ChatAdminRequiredError(request=None),
+        )
+        joined = "\n".join(session.sql)
+        self.assertIn("'restricted'", joined)
+        self.assertIn("group_profiles.tg_chat_id = 1234567890", joined)
+
+    async def test_unrecognized_target_is_ignored(self) -> None:
+        session = _RecordingSession()
+        await self.harness.runner._remember_target_status(
+            session, self.account, "not-a-target", None, ChatWriteForbiddenError(request=None)
+        )
+        self.assertEqual(session.sql, [])
+
+    async def test_entity_path_delegates_to_profile_writer(self) -> None:
+        session = _RecordingSession()
+        await self.harness.runner._remember_target_status(
+            session, self.account, "@g424242", _channel(), ChatWriteForbiddenError(request=None)
+        )
+        joined = "\n".join(session.sql)
+        self.assertIn("INSERT INTO group_profiles", joined)
+        self.assertIn("'restricted'", joined)

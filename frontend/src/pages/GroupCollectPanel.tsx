@@ -36,6 +36,7 @@ type TargetMode = 'profiles' | 'links';
 const SEND_COLOR: Record<string, string | undefined> = {
   open: 'green',
   restricted: 'red',
+  pending: 'gold',
 };
 
 const STAGE_KEYS = [

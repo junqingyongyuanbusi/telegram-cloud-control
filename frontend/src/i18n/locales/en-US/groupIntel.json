@@ -50,6 +50,7 @@
   "sendPermission": {
     "open": "Speakable",
     "restricted": "Muted",
+    "pending": "Pending approval",
     "unknown": "Unverified"
   },
   "activity": {

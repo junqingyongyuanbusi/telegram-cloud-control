@@ -50,6 +50,7 @@
   "sendPermission": {
     "open": "可发言",
     "restricted": "禁言",
+    "pending": "待审批",
     "unknown": "未校验"
   },
   "activity": {

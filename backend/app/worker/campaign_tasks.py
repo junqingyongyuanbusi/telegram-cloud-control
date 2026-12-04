@@ -802,6 +802,7 @@ class CampaignTasksMixin:
         rng = self._campaign_rng(task, payload)
         text = self._campaign_text(payload, rng)
         material = await self._payload_material(session, payload)
+        entity: Any = None
         try:
             entity = await self._resolve_group_entity(session, task, payload, client)
             await self._campaign_send_one(session, task, account, client, entity, text, material=material)
@@ -810,6 +811,13 @@ class CampaignTasksMixin:
                 raise await self._pause_for_flood(
                     session, task, account, exc, action_label="群发"
                 ) from exc
+            await self._remember_target_status(
+                session,
+                account,
+                payload.get("group") or payload.get("target_group") or payload.get("target"),
+                entity,
+                exc,
+            )
             if isinstance(exc, TaskFailure):
                 raise
             await self._apply_status(session, account, exc)
@@ -1051,6 +1059,7 @@ class CampaignTasksMixin:
                             "error": "已提交入群申请，等待管理员通过",
                         }
                     )
+                    await self._remember_target_status(session, account, raw, entity, exc)
                 else:
                     failed += 1
                     error = exc.error if isinstance(exc, TaskFailure) else describe_exception(exc)
@@ -1058,6 +1067,7 @@ class CampaignTasksMixin:
                     failures.append(result)
                     results.append(result)
                     await self._note_account_status(session, account, exc)
+                    await self._remember_target_status(session, account, raw, entity, exc)
             else:
                 sent += 1
                 link = _message_link(entity, sent_msg)
@@ -1114,14 +1124,33 @@ class CampaignTasksMixin:
             )
         return str(path)
 
-    #: 发送失败能确定「这个号在这个群发不了」的错误特征。账号级错误是 PeerFlood 一类，
-    #: 不在这个列表里，所以不会连累具体某个群。
+    #: 发送/加群失败能确定「这个号在这个群发不了」的错误特征。账号级错误是 PeerFlood、
+    #: UserBannedInChannel 一类，不在这个列表里，所以不会连累具体某个群。
     _POST_FORBIDDEN_HINTS = (
         "ChatWriteForbiddenError",
         "UserNotParticipantError",
         "ChannelPrivateError",
+        "ChatAdminRequiredError",
+        "ChatSendPlainForbiddenError",
+        "ChatSendMediaForbiddenError",
         "没有在该会话发言的权限",
+        "ALLOW_PAYMENT_REQUIRED",
+        "TOPIC_CLOSED",
+        "入群验证未通过",
     )
+    #: 入群申请已提交、等管理员通过：先记「待审批」，批了以后一次发送会刷成 open。
+    _POST_PENDING_HINTS = ("InviteRequestSentError", "已提交入群申请")
+
+    def _post_status_for_error(self, exc: Optional[BaseException]) -> Optional[str]:
+        """失败原因 → 档案里的发言状态；与群权限无关的错误（限流、账号级）返回 None。"""
+        if exc is None:
+            return None
+        text = describe_exception(exc)
+        if any(hint in text for hint in self._POST_PENDING_HINTS):
+            return "pending"
+        if any(hint in text for hint in self._POST_FORBIDDEN_HINTS):
+            return "restricted"
+        return None
 
     async def _remember_post_status(
         self,
@@ -1135,13 +1164,15 @@ class CampaignTasksMixin:
         """把这次发送的结果写回群档案的发言状态和会话的 can_send。
 
         群档案是一号一群一行，`send_permission` 记的就是这个号在这个群能不能说话：
-        发出去了就是 open，被禁言 / 被移出 / 群变私有就是 restricted。写回之后，
-        找群列表、群发选群、覆盖预览都读同一份状态，不用等下一次会话同步。
-        只认会话级错误，限流和账号级错误不改档案；回写失败只记日志，不改变发送结果。
+        发出去了就是 open，被禁言 / 被移出 / 群变私有就是 restricted，入群申请
+        待管理员审批就是 pending。写回之后，找群列表、群发选群、覆盖预览都读
+        同一份状态，不用等下一次会话同步。只认会话级错误，限流和账号级错误
+        不改档案；回写失败只记日志，不改变发送结果。
         """
         if not isinstance(entity, (tl_types.Chat, tl_types.Channel)):
             return
-        if not ok and not any(hint in describe_exception(exc) for hint in self._POST_FORBIDDEN_HINTS):
+        status = "open" if ok else self._post_status_for_error(exc)
+        if status is None:
             return
         try:
             chat_id = utils.get_peer_id(entity, add_mark=False)
@@ -1156,7 +1187,6 @@ class CampaignTasksMixin:
             kind = "megagroup"
         else:
             kind = "channel"
-        status = "open" if ok else "restricted"
         now = datetime.now(timezone.utc)
         try:
             stmt = pg_insert(GroupProfile).values(
@@ -1193,6 +1223,63 @@ class CampaignTasksMixin:
                     "worker_id": self.worker.worker_id,
                     "account_id": str(account.id),
                     "tg_chat_id": chat_id,
+                    "error": str(exc2)[:200],
+                },
+            )
+
+    async def _remember_target_status(
+        self, session: Any, account: TgAccount, raw: Any, entity: Any, exc: BaseException
+    ) -> None:
+        """实体都拿不到时（解析失败、加群被拒、待审批）也把状态写回档案。
+
+        这些错误发生在发送口之前，`_remember_post_status` 没有实体可写，只能按
+        任务里的 @username 或数字 id 更新已有的档案行和会话行。只更新不新建，
+        避免从一条失败记录凭空造出群档案。
+        """
+        if isinstance(entity, (tl_types.Chat, tl_types.Channel)):
+            await self._remember_post_status(session, account, entity, ok=False, exc=exc)
+            return
+        status = self._post_status_for_error(exc)
+        if status is None:
+            return
+        target = str(raw or "").strip()
+        if target.startswith("@"):
+            name = target.lstrip("@").lower()
+            if not name:
+                return
+            profile_clause = func.lower(GroupProfile.username) == name
+            dialog_clause = func.lower(Dialog.username) == name
+        elif target.lstrip("-").isdigit():
+            chat_id = int(target)
+            if chat_id < 0:
+                chat_id = -chat_id - 1000000000000 if chat_id < -1000000000000 else -chat_id
+            profile_clause = GroupProfile.tg_chat_id == chat_id
+            dialog_clause = Dialog.tg_chat_id.in_({chat_id, -chat_id, -1000000000000 - chat_id})
+        else:
+            return
+        now = datetime.now(timezone.utc)
+        try:
+            await session.execute(
+                update(GroupProfile)
+                .where(
+                    GroupProfile.account_id == account.id,
+                    profile_clause,
+                    GroupProfile.send_permission.is_distinct_from(status),
+                )
+                .values(send_permission=status, last_verified_at=now)
+            )
+            await session.execute(
+                update(Dialog)
+                .where(Dialog.account_id == account.id, dialog_clause, Dialog.can_send.is_(True))
+                .values(can_send=False)
+            )
+        except Exception as exc2:  # noqa: BLE001
+            self.log.warning(
+                "回写目标群发言状态失败",
+                extra={
+                    "worker_id": self.worker.worker_id,
+                    "account_id": str(account.id),
+                    "target": target[:100],
                     "error": str(exc2)[:200],
                 },
             )
