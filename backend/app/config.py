@@ -129,7 +129,14 @@ class Settings(BaseSettings):
     feishu_field_time: str = "时间"
     feishu_field_trace: str = "追参编号"
     feishu_field_link: str = "发送链接"
+    # 「国家/地区」列现在回传群档案的语言码（en / vi / th …），列名不变
     feishu_field_country: str = "国家/地区"
+    # 语言码写哪一列；留空 = 和 feishu_field_country 同一列（表格加独立列时再改这里）
+    feishu_field_language: str = ""
+    # 该列的真实含义：language=写语言码，country=写映射后的中文国家名（旧行为）
+    feishu_country_field_kind: str = "language"
+    # 列类型缓存秒数。飞书表格改列类型后不能一直用旧类型拼值，过期就重读
+    feishu_fields_cache_ttl: float = 600.0
 
     # ---------- 账号矩阵：节流与防封 ----------
     # 号龄养号阶梯之外的全局上限（阶梯见 services/throttle.py 的 WARMUP_LADDER）

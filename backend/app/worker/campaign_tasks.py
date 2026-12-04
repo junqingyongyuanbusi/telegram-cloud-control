@@ -74,6 +74,8 @@ from app.services.ai import ai_service
 from app.services import feishu_bitable
 from app.services.material_pick import MaterialNotFound, resolve_material
 from app.services.inbound import publish_message, upsert_dialog
+from app.services.group_intel import upsert_profile
+from app.services.group_precision import detect_group_language
 from app.services.throttle import action_cost, allow_action, note_flood, record_action
 from app.worker.handlers import MessageData, persist_message
 from app.worker.entities import FLOOD_ERRORS, resolve_can_send, resolve_chat_entity, resolve_entity
@@ -839,6 +841,92 @@ class CampaignTasksMixin:
             self.log.debug("查询群档案国家失败", exc_info=True)
             return ""
 
+    async def _group_language(self, session: Any, account: TgAccount, entity: Any) -> str:
+        """目标群档案里的语言码（en / vi / th …）；优先本账号采的档案，没有就取同群任意一份。"""
+        try:
+            chat_id = utils.get_peer_id(entity, add_mark=False)
+        except TypeError:
+            chat_id = getattr(entity, "id", None)
+        if chat_id is None:
+            return ""
+        try:
+            own = await session.scalar(
+                select(GroupProfile.language)
+                .where(GroupProfile.tg_chat_id == chat_id, GroupProfile.account_id == account.id)
+                .limit(1)
+            )
+            language = str(own or "")
+            if language and language != "unknown":
+                return language
+            other = await session.scalar(
+                select(GroupProfile.language)
+                .where(
+                    GroupProfile.tg_chat_id == chat_id,
+                    GroupProfile.language.is_not(None),
+                    GroupProfile.language != "unknown",
+                )
+                .limit(1)
+            )
+            return str(other or "")
+        except Exception:  # noqa: BLE001 - 回传是尽力而为，查不到就不写语言
+            self.log.debug("查询群档案语言失败", exc_info=True)
+            return ""
+
+    async def _ensure_group_language(
+        self, session: Any, account: TgAccount, client: Any, entity: Any
+    ) -> str:
+        """素材群发前给目标群补齐档案语言，回传给飞书的语言码就来自这里。
+
+        只读一次 GetFullChannel 拿真实简介，不读消息、不进群：简介通常是英文的，
+        语言判断会退到群名，比单看群名准得多。失败一律当「没有语言」，不影响发送。
+        """
+        try:
+            if isinstance(entity, tl_types.Channel) and getattr(entity, "megagroup", False):
+                about = str(getattr(entity, "about", "") or "")
+                if not about:
+                    try:
+                        full = await client(functions.channels.GetFullChannelRequest(channel=entity))
+                        about = str(getattr(getattr(full, "full_chat", None), "about", "") or "")
+                    except FLOOD_ERRORS:
+                        raise
+                    except Exception:  # noqa: BLE001 - 拿不到简介就只用群名判断
+                        about = ""
+                language = detect_group_language(
+                    str(getattr(entity, "title", "") or ""), about
+                )
+                if language and language != "unknown":
+                    await upsert_profile(
+                        session,
+                        account_id=account.id,
+                        tg_chat_id=utils.get_peer_id(entity, add_mark=False),
+                        title=str(getattr(entity, "title", "") or ""),
+                        username=getattr(entity, "username", None),
+                        kind="megagroup",
+                        about=about,
+                        language=language,
+                        source="material_send",
+                        touch_collected_at=False,
+                    )
+                return "" if language == "unknown" else language
+            if isinstance(entity, tl_types.Chat):
+                # 普通群没有简介；名字里能判出语言就补上，判不出就留空
+                language = detect_group_language(str(getattr(entity, "title", "") or ""), "")
+                if language and language != "unknown":
+                    await upsert_profile(
+                        session,
+                        account_id=account.id,
+                        tg_chat_id=int(getattr(entity, "id", 0)),
+                        title=str(getattr(entity, "title", "") or ""),
+                        kind="chat",
+                        language=language,
+                        source="material_send",
+                        touch_collected_at=False,
+                    )
+                return "" if language == "unknown" else language
+        except Exception:  # noqa: BLE001 - 回传是尽力而为，判语言失败不影响发送
+            self.log.debug("素材群发补群语言失败", exc_info=True)
+        return ""
+
     async def _material_send(self, session: Any, task: Task, account: Optional[TgAccount]) -> dict:
         """素材群发：按素材库内容发给指定群或逐个私信目标。
 
@@ -888,6 +976,7 @@ class CampaignTasksMixin:
             raw = raw_targets[index]
             joined_now = False
             entity: Any = None
+            target_language = ""
             try:
                 entity, joined_now = await self._material_target_entity(
                     session,
@@ -899,6 +988,10 @@ class CampaignTasksMixin:
                     auto_verify=auto_verify,
                     verify_timeout=verify_timeout,
                 )
+                # 先查档案（零 RPC），查不到才拉一次简介补判，免得每个目标都多打一次请求
+                target_language = await self._group_language(session, account, entity)
+                if not target_language:
+                    target_language = await self._ensure_group_language(session, account, client, entity)
                 picked = material
                 if material_name:
                     try:
@@ -968,7 +1061,7 @@ class CampaignTasksMixin:
                         link=link,
                         sent_at=getattr(sent_msg, "date", None),
                         trace=str(picked.name or "").strip() or f"#{str(picked.id)[:8]}",
-                        country=await self._group_country(session, account, entity),
+                        language=target_language,
                     )
                     if link
                     else False
