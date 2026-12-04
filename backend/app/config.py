@@ -123,6 +123,8 @@ class Settings(BaseSettings):
     feishu_bitable_app_token: str = ""
     feishu_bitable_table_id: str = ""
     feishu_bitable_enabled: bool = True
+    # 批次跑完后往这个群机器人 webhook 推一条汇总；为空时静默关闭
+    feishu_batch_webhook_url: str = ""
     # 列名沿用表格里的表头；改表格列名时同步改这里
     feishu_field_time: str = "时间"
     feishu_field_trace: str = "追参编号"

@@ -76,6 +76,7 @@ from app.schemas.campaign import (
     ScheduleUpdateRequest,
 )
 from app.services.campaign_scheduler import fire_schedule, initial_next_run, next_daily_run
+from app.services.feishu_webhook import notify_batch_complete
 from app.services.material_pick import MaterialNotFound, resolve_material
 
 logger = logging.getLogger(__name__)
@@ -1228,6 +1229,8 @@ async def cancel_batch(
     )
     await session.commit()
     await publish_task_safely({"task_id": None, "type": "", "ok": False, "detail": f"批次 {batch_id} 已取消 {cancelled} 条任务"})
+    # 还在跑的任务会自己收尾，那时由 Worker 侧补发；这里只处理「取消后已全部终态」的批次
+    await notify_batch_complete(batch_id)
     logger.info("取消批次 batch=%s 取消=%s by=%s", batch_id, cancelled, user.username)
     return BulkResultResponse(
         ok=True,

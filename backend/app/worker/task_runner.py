@@ -49,6 +49,7 @@ from app.models import (
 )
 from app.services.inbound import preview_of, publish_message, upsert_dialog
 from app.services.account_label import account_label
+from app.services.feishu_webhook import notify_batch_complete
 from app.services.throttle import note_flood
 from app.services.username import USERNAME_RULE_TEXT, normalize_username, validate_username
 from app.worker import login as login_flow
@@ -161,6 +162,7 @@ class TaskRunner(CampaignTasksMixin, GroupIntelMixin, OfficialTasksMixin):
         outcome = "failed"
         failure: Optional[TaskFailure] = None
         drop_account_id: Optional[uuid.UUID] = None
+        batch_id: Optional[str] = None
         extra = {
             "worker_id": self.worker.worker_id,
             "account_id": str(claim.account_id) if claim.account_id else "",
@@ -195,6 +197,9 @@ class TaskRunner(CampaignTasksMixin, GroupIntelMixin, OfficialTasksMixin):
                 account = await session.get(TgAccount, task.account_id)
                 if account is None:
                     raise TaskFailure("任务对应的账号不存在", retryable=False)
+                # 批次汇总通知：事务提交后如果这条任务把批次带到终态，就推一条飞书
+                payload = task.payload if isinstance(task.payload, dict) else {}
+                batch_id = str(payload.get("batch_id") or "")
 
                 # 任务一启动就写第一条日志。此前要等 handler 干出第一步才有内容，
                 # 而用户点「日志」往往正是在任务刚启动、还没有任何步骤的时候——
@@ -244,6 +249,9 @@ class TaskRunner(CampaignTasksMixin, GroupIntelMixin, OfficialTasksMixin):
             # 事务已提交，副作用放这里
             if drop_account_id is not None:
                 await self.worker.invalidate_connection(drop_account_id, drop=True)
+            # 重试中的任务批次还没结束，只有真正到终态才检查
+            if batch_id and outcome in ("ok", "failed"):
+                await notify_batch_complete(batch_id)
             if outcome == "ok":
                 if claim.type in LOGIN_TYPES and claim.account_id is not None:
                     await self.worker.invalidate_connection(claim.account_id)
