@@ -353,7 +353,7 @@
     "groupSource": "选择素材",
     "groupTarget": "发送目标",
     "groupRhythm": "发送节奏",
-    "sourceTooltip": "具体素材：每次发同一条；按名称成组：每次从同名素材里轮发一条，发完一轮前不重复（例如 007456 有 12 条）",
+    "sourceTooltip": "具体素材：每次都发同一条；按名称成组：每个账号、每个群发送时都从同名素材里随机挑一条（例如 007456 有 12 条），不再固定同一条",
     "sourceSingle": "具体素材",
     "sourceGroup": "按名称成组",
     "materialLabel": "素材",

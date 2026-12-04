@@ -659,14 +659,21 @@ async def material_send(
     session: AsyncSession = Depends(get_session),
     user: User = Depends(get_current_user),
 ) -> BulkResultResponse:
+    # 先验证素材存在（按名成组时确认组里至少有一条），但选中哪一条交给 worker：
+    # 每个账号、每个群发送时各自随机，不在提交这一刻定死一条。
     try:
         material = await resolve_material(
             session, material_id=payload.material_id, material_name=payload.material_name
         )
     except MaterialNotFound as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    selection = (
+        {"material_name": payload.material_name}
+        if payload.material_name
+        else {"material_id": str(material.id)}
+    )
     params = {
-        "material_id": str(material.id),
+        **selection,
         "target_group": payload.target_group.strip() if payload.target_group else None,
         "targets": payload.targets,
         "min_interval": payload.min_interval,

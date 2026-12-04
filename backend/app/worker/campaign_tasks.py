@@ -72,6 +72,7 @@ from app.models import (
 )
 from app.services.ai import ai_service
 from app.services import feishu_bitable
+from app.services.material_pick import MaterialNotFound, resolve_material
 from app.services.inbound import publish_message, upsert_dialog
 from app.services.throttle import action_cost, allow_action, note_flood, record_action
 from app.worker.handlers import MessageData, persist_message
@@ -839,17 +840,24 @@ class CampaignTasksMixin:
             return ""
 
     async def _material_send(self, session: Any, task: Task, account: Optional[TgAccount]) -> dict:
-        """素材群发：按素材库内容发给指定群或逐个私信目标。"""
+        """素材群发：按素材库内容发给指定群或逐个私信目标。
+
+        payload 带 `material_id` 时整批固定发这一条；带 `material_name` 时每个目标
+        现从同名素材组里随机挑一条，同一批任务里不同账号、不同群互不相同。
+        """
         assert account is not None
         self._ensure_sendable(account)
         await self._throttle_gate(account, task)
         payload = dict(task.payload or {})
         material_id = payload.get("material_id")
-        if not material_id:
-            raise TaskFailure("素材群发任务缺少 material_id", retryable=False)
-        material = await session.get(Material, uuid.UUID(str(material_id)))
-        if material is None:
-            raise TaskFailure("素材不存在（可能已被删除）", retryable=False)
+        material_name = str(payload.get("material_name") or "").strip()
+        if not material_id and not material_name:
+            raise TaskFailure("素材群发任务缺少 material_id / material_name", retryable=False)
+        material: Optional[Material] = None
+        if material_id:
+            material = await session.get(Material, uuid.UUID(str(material_id)))
+            if material is None:
+                raise TaskFailure("素材不存在（可能已被删除）", retryable=False)
         client = self._client(account.id)
         rng = self._campaign_rng(task, payload)
 
@@ -867,7 +875,6 @@ class CampaignTasksMixin:
 
         min_interval = self._interval_of(payload, "min_interval", 3.0)
         max_interval = self._interval_of(payload, "max_interval", 8.0)
-        caption = naturalize(material.text, rng) if (material.text and payload.get("naturalize")) else (material.text or "")
         results = _restore_prefix_checkpoint(
             dict(task.result or {}), "material_send_checkpoint", raw_targets, legacy_count_key="sent"
         )
@@ -892,8 +899,21 @@ class CampaignTasksMixin:
                     auto_verify=auto_verify,
                     verify_timeout=verify_timeout,
                 )
-                if material.kind == MaterialKind.text:
-                    body = str(material.text or "").strip()
+                picked = material
+                if material_name:
+                    try:
+                        # 每个目标单独挑：组里每条都有可能，账号之间、群之间不固定同一条。
+                        picked = await resolve_material(session, material_name=material_name)
+                    except MaterialNotFound as exc:
+                        raise TaskFailure(str(exc), retryable=False) from exc
+                assert picked is not None
+                caption = (
+                    naturalize(picked.text, rng)
+                    if (picked.text and payload.get("naturalize"))
+                    else (picked.text or "")
+                )
+                if picked.kind == MaterialKind.text:
+                    body = str(picked.text or "").strip()
                     if not body:
                         raise TaskFailure("文字素材内容为空", retryable=False)
                     sent_msg = await self._campaign_send_one(session, task, account, client, entity, body)
@@ -901,7 +921,7 @@ class CampaignTasksMixin:
                     # 走统一的发送口：文件/图片也要记节流额度与动作时间，
                     # 之前直接 send_file 让媒体发送完全绕过了每日配额和最小间隔。
                     sent_msg = await self._campaign_send_one(
-                        session, task, account, client, entity, caption, material=material
+                        session, task, account, client, entity, caption, material=picked
                     )
             except Exception as exc:  # noqa: BLE001
                 if _extract_flood_wait(exc) is not None:
@@ -947,7 +967,7 @@ class CampaignTasksMixin:
                     await feishu_bitable.push_material_sent(
                         link=link,
                         sent_at=getattr(sent_msg, "date", None),
-                        trace=str(material.name or "").strip() or f"#{str(material.id)[:8]}",
+                        trace=str(picked.name or "").strip() or f"#{str(picked.id)[:8]}",
                         country=await self._group_country(session, account, entity),
                     )
                     if link
@@ -968,15 +988,20 @@ class CampaignTasksMixin:
 
         if sent == 0 and failed:
             raise TaskFailure(f"素材群发全部失败，首错：{failures[0]['error']}", retryable=False)
-        return {
-            "material_id": str(material.id),
-            "kind": material.kind.value,
+        summary: dict = {
             "sent": sent,
             "failed": failed,
             "pending_approval": pending_approval,
             "results": results[:100],
             "failures": failures[:20],
         }
+        if material is not None:
+            summary["material_id"] = str(material.id)
+            summary["kind"] = material.kind.value
+        else:
+            # 按组随机时每个目标可能不同，结果里记组名，不记某一条的 id。
+            summary["material_name"] = material_name
+        return summary
 
     def _material_path(self, material: Material) -> str:
         """素材 → 本地文件绝对路径。"""

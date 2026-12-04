@@ -353,7 +353,7 @@
     "groupSource": "Material",
     "groupTarget": "Targets",
     "groupRhythm": "Pacing",
-    "sourceTooltip": "One material: send the same item every run. By name group: rotate through same-named materials without repeats until the pool is exhausted (e.g. 12 items named 007456)",
+    "sourceTooltip": "One material: send the same item every time. By name group: each account and each group picks a random item from the same-named pool at send time (e.g. 12 items named 007456), so they no longer share one fixed item",
     "sourceSingle": "One material",
     "sourceGroup": "By name group",
     "materialLabel": "Material",

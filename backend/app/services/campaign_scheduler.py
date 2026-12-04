@@ -9,8 +9,8 @@
 - `daily`：每次取严格晚于当前时间的下一个 `daily_time`（本机时区），例如每天 10:00。
   API 停机几天后恢复只补跑一次，然后回到定点网格；`total_runs` 跑满后自动停用。
 
-素材群发若只给了 `material_name`，在展开任务之前先选一条（`services/material_pick.py`）：
-同一计划按 `scheduled_runs` 稳定轮发，同一次执行里所有账号发同一条内容。
+素材群发只给 `material_name` 时原样下发给 worker，由每个账号、每个群在发送时
+从同名素材组里各自随机挑一条（`services/material_pick.py`），计划这边不预先定死。
 
 时间窗（send_window）交给任务侧的 `_gate_send_window` 继续兜底：
 计划照常提交，不在窗口内的任务会自己顺延到窗口开始，不会白挨一次 PeerFlood。
@@ -86,7 +86,7 @@ def initial_next_run(
     return base
 
 
-async def _dispatch(session, schedule: CampaignSchedule, *, manual: bool = False) -> int:
+async def _dispatch(session, schedule: CampaignSchedule) -> int:
     """按计划 payload 调对应端点的提交函数，返回入队任务数。"""
     # 延迟导入：routers 那边会 import services，顶层 import 会成环
     from app.api.routers.campaigns import (
@@ -120,20 +120,7 @@ async def _dispatch(session, schedule: CampaignSchedule, *, manual: bool = False
         for key, value in dict(schedule.payload or {}).items()
         if key not in {"batch_id", "account_index", "account_count"}
     }
-    # 同名素材池：先选一条再走端点，保证同一次执行里所有账号发同一条内容。
-    # 自动执行按 scheduled_runs 稳定轮发；手动「立即执行」随机，不占轮发序号。
-    if schedule.action == "material_send" and raw.get("material_name") and not raw.get("material_id"):
-        from app.services.material_pick import resolve_material
-
-        picked = await resolve_material(
-            session,
-            material_name=str(raw.get("material_name")),
-            seed=None if manual else str(schedule.id),
-            occurrence=0 if manual else int(schedule.scheduled_runs or 0),
-        )
-        raw["material_id"] = str(picked.id)
-        raw.pop("material_name", None)
-
+    # 同名素材组原样传给端点：worker 每发一个目标现挑一条，不同账号、不同群不同内容。
     request = request_cls(**raw)
     result = await endpoint(request, session=session, user=user)
     return len(result.task_ids or [])
@@ -147,7 +134,7 @@ async def fire_schedule(session, schedule: CampaignSchedule, *, manual: bool = F
     """
     now = _now()
     try:
-        count = await _dispatch(session, schedule, manual=manual)
+        count = await _dispatch(session, schedule)
         schedule.last_error = ""
         logger.info(
             "定时计划已提交 schedule=%s action=%s 入队=%s manual=%s",

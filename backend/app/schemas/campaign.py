@@ -233,7 +233,7 @@ class MaterialSendRequest(BulkScopeRequest):
     material_name: Optional[str] = Field(
         default=None,
         max_length=128,
-        description="按素材名成组：同名素材里每次选一条（定时轮发用），与 material_id 二选一",
+        description="按素材名成组：每个账号、每个群发送时从同名素材里随机选一条，与 material_id 二选一",
     )
     target_group: Optional[str] = Field(
         default=None,
