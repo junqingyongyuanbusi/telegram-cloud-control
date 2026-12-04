@@ -815,7 +815,9 @@ class CampaignTasksMixin:
         回传是尽力而为：实体或查询异常都不影响发送，查不到就当空。
         """
         try:
-            chat_id = utils.get_peer_id(entity)
+            # 档案里的 tg_chat_id 存的是未标记的正数 id（int(chat.id)），
+            # get_peer_id 默认返回 -100… 标记 id，拿去查永远对不上。
+            chat_id = utils.get_peer_id(entity, add_mark=False)
         except TypeError:
             chat_id = getattr(entity, "id", None)
         if chat_id is None:
