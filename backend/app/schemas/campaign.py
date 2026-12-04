@@ -78,8 +78,8 @@ class _TextPoolMixin(BaseModel):
 
 class BulkPmRequest(BulkScopeRequest, _TextPoolMixin):
     targets: List[str] = Field(default_factory=list, description="私信目标：@username / 手机号 / 数字 user_id")
-    min_interval: float = Field(default=3.0, ge=1, le=60, description="同一号每两个目标之间的最小间隔（秒）")
-    max_interval: float = Field(default=8.0, ge=1, le=120, description="同一号每两个目标之间的最大间隔（秒）")
+    min_interval: float = Field(default=3.0, ge=1, le=600, description="同一号每两个目标之间的最小间隔（秒）")
+    max_interval: float = Field(default=8.0, ge=1, le=1200, description="同一号每两个目标之间的最大间隔（秒）")
     material_id: Optional[uuid.UUID] = Field(
         default=None,
         description="可选：附带素材（图片/视频/文档），文本会作为配文一起发；不填则只发文本",
@@ -242,8 +242,8 @@ class MaterialSendRequest(BulkScopeRequest):
     targets: Optional[List[str]] = Field(
         default=None, description="发送目标（每行一个）：@用户名 / 手机号 / 群 ID，群与私信目标可混排"
     )
-    min_interval: float = Field(default=3.0, ge=1, le=60)
-    max_interval: float = Field(default=8.0, ge=1, le=120)
+    min_interval: float = Field(default=3.0, ge=1, le=600)
+    max_interval: float = Field(default=8.0, ge=1, le=1200)
     ensure_membership: bool = Field(
         default=True,
         description=(

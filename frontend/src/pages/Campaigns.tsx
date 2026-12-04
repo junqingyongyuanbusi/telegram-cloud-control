@@ -2093,10 +2093,10 @@ export default function Campaigns() {
           <RhythmPresets />
           <div className="tg-form-grid">
             <Form.Item label={t('bulkPm.minInterval')} name="min_interval" initialValue={3}>
-              <InputNumber min={1} max={60} style={{ width: '100%' }} />
+              <InputNumber min={1} max={600} style={{ width: '100%' }} />
             </Form.Item>
             <Form.Item label={t('bulkPm.maxInterval')} name="max_interval" initialValue={8}>
-              <InputNumber min={1} max={120} style={{ width: '100%' }} />
+              <InputNumber min={1} max={1200} style={{ width: '100%' }} />
             </Form.Item>
             <Form.Item
               label={t('bulkPm.parseModeLabel')}
@@ -2413,10 +2413,10 @@ export default function Campaigns() {
           <div className="tg-form-group-title">{t('materialSend.groupRhythm')}</div>
           <div className="tg-form-grid tg-mat-rhythm">
             <Form.Item label={t('materialSend.minInterval')} name="min_interval" initialValue={3}>
-              <InputNumber min={1} max={60} style={{ width: '100%' }} />
+              <InputNumber min={1} max={600} style={{ width: '100%' }} />
             </Form.Item>
             <Form.Item label={t('materialSend.maxInterval')} name="max_interval" initialValue={8}>
-              <InputNumber min={1} max={120} style={{ width: '100%' }} />
+              <InputNumber min={1} max={1200} style={{ width: '100%' }} />
             </Form.Item>
             <Form.Item
               label={t('materialSend.dispatchLabel')}
