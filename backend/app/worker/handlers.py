@@ -32,6 +32,7 @@ from app.services.reply_rules import cooling_down
 from app.services.reply_rules import load_reply_rules as reply_load_rules
 from app.services.reply_rules import pick_rule as pick_reply_rule
 from app.services.keyword_watch import load_rules as keyword_load_rules
+from app.services.keyword_watch import publish_keyword_notice
 from app.services.keyword_watch import scan as keyword_scan
 from app.services.keyword_watch import record_hit as record_keyword_hit
 from app.services.inbound import ingest_message, publish_message
@@ -55,6 +56,21 @@ def display_name_of_entity(entity: Any) -> str:
     if name:
         return name
     return getattr(entity, "username", None) or ""
+
+
+def _sender_name_from_message(message: Any) -> str:
+    """从消息对象本身兜底提取发送者显示名：优先 sender 实体，其次频道署名 post_author。"""
+    if message is None:
+        return ""
+    sender = getattr(message, "sender", None)
+    if sender is not None:
+        name = display_name_of_entity(sender)
+        if name:
+            return name
+    post_author = getattr(message, "post_author", None)
+    if post_author:
+        return str(post_author).strip()
+    return ""
 
 
 def dialog_kind_of(*, chat: Any = None, is_private: bool = False, is_group: bool = False) -> DialogKind:

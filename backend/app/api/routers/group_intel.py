@@ -1125,6 +1125,16 @@ async def list_profiles(
         conditions.append(
             or_(GroupProfile.send_permission.is_(None), GroupProfile.send_permission != "restricted")
         )
+        # 同一群在不同账号下可能有多行：只要任意可见行已确认 restricted，就不算可发言，
+        # 防止某账号发送失败后，另一个采集号的旧 open 行继续绕过「只看可发言」筛选。
+        restricted_chats = select(GroupProfile.tg_chat_id).where(
+            GroupProfile.send_permission == "restricted"
+        )
+        if ids is not None:
+            restricted_chats = restricted_chats.where(GroupProfile.account_id.in_(ids))
+        if account_id is not None:
+            restricted_chats = restricted_chats.where(GroupProfile.account_id == account_id)
+        conditions.append(GroupProfile.tg_chat_id.not_in(restricted_chats))
 
     # 类型/国家/语言/来源筛选只收窄结果，不参与分面统计：
     # 否则选中某一项之后下拉只剩该项，用户没法直接切换到其他值。
@@ -1160,14 +1170,17 @@ async def list_profiles(
         nulls_last=True,
         tiebreaker=GroupProfile.id,
     )
-    # 唯一键是 (account_id, tg_chat_id)：同一个群被两个号各采一次就有两行。
-    # 列表按群去重，每群挑一行展示（优先带邀请链接、最近采集的），否则同一群会成对出现。
+    # 唯一键是 (account_id, tg_chat_id)：同一个群被多个号各采一次或发送回写后会有多行。
+    # 列表按群去重：优先展示最新校验状态，同校验时间优先保留人数/语言/邀请链接更完整的采集行。
     per_chat = (
         select(GroupProfile.id)
         .where(*conditions)
         .distinct(GroupProfile.tg_chat_id)
         .order_by(
             GroupProfile.tg_chat_id,
+            GroupProfile.last_verified_at.desc().nullslast(),
+            GroupProfile.member_count.is_(None),
+            GroupProfile.language.is_(None),
             GroupProfile.invite_link.is_(None),
             GroupProfile.collected_at.desc().nullslast(),
             GroupProfile.id,

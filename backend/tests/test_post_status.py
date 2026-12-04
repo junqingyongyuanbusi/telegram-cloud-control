@@ -23,6 +23,7 @@ from unittest.mock import AsyncMock, patch
 from telethon import functions
 from telethon.errors import (
     ChatAdminRequiredError,
+    ChatGuestSendForbiddenError,
     ChatWriteForbiddenError,
     FloodWaitError,
     InviteRequestSentError,
@@ -32,6 +33,7 @@ from telethon.tl import types as tl_types
 
 from app.models import TaskType
 from app.worker import campaign_tasks as campaign_mod
+from app.worker.handlers import message_data_from_telethon
 from app.worker.telethon_account import TaskFailure
 
 from tests.test_flood_wait_behavior import _Harness, _ScriptedClient, _make_account, _make_task
@@ -101,8 +103,19 @@ class RememberPostStatusTests(unittest.IsolatedAsyncioTestCase):
         await self.harness.runner._remember_post_status(session, self.account, _channel(), ok=False, exc=exc)
         joined = "\n".join(session.sql)
         self.assertIn("'restricted'", joined)
+        self.assertIn("UPDATE group_profiles", joined)
+        self.assertIn("group_profiles.tg_chat_id = 424242", joined)
+        self.assertIn("group_profiles.account_id !=", joined)
         self.assertIn("can_send=false", joined)
         self.assertIn("can_send IS true", joined)
+
+    async def test_pending_entity_does_not_downgrade_restricted(self) -> None:
+        session = _RecordingSession()
+        exc = InviteRequestSentError(request=None)
+        await self.harness.runner._remember_post_status(session, self.account, _channel(), ok=False, exc=exc)
+        joined = "\n".join(session.sql)
+        self.assertIn("'pending'", joined)
+        self.assertGreaterEqual(joined.count("send_permission IS DISTINCT FROM 'restricted'"), 2)
 
     async def test_rate_limit_leaves_profile_alone(self) -> None:
         session = _RecordingSession()
@@ -177,6 +190,7 @@ class StatusClassificationTests(unittest.TestCase):
     def test_group_level_errors_are_restricted(self) -> None:
         cases = [
             ChatAdminRequiredError(request=None),
+            ChatGuestSendForbiddenError(request=None),
             RuntimeError("ForbiddenError: ALLOW_PAYMENT_REQUIRED_2"),
             RuntimeError("RPCError 400: TOPIC_CLOSED"),
             TaskFailure("入群验证未通过，已跳过发送"),
@@ -212,6 +226,9 @@ class RememberTargetStatusTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("UPDATE group_profiles", joined)
         self.assertIn("'pending'", joined)
         self.assertIn("lower(group_profiles.username) = 'cosmosairdrops'", joined)
+        # 群级状态同步同群所有账号的档案行，不能被 account_id 限制只改发消息号
+        update_gp = next(sql for sql in session.sql if sql.startswith("UPDATE group_profiles"))
+        self.assertNotIn("group_profiles.account_id", update_gp)
         self.assertIn("UPDATE dialogs", joined)
         self.assertIn("lower(dialogs.username) = 'cosmosairdrops'", joined)
         self.assertIn("can_send=false", joined)
@@ -304,3 +321,27 @@ class JoinApprovalChatTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(InviteRequestSentError) as ctx:
             await self.harness.runner._join_target_for_pipeline(call, "https://t.me/+AbCdEf123")
         self.assertIs(getattr(ctx.exception, "chat", None), chat)
+
+
+class MessageSenderFallbackTests(unittest.TestCase):
+    """handlers.message_data_from_telethon 的发送者显示名兜底不能抛 NameError。"""
+
+    def test_falls_back_to_message_sender_then_post_author(self) -> None:
+        sender = types.SimpleNamespace(first_name="Alice", last_name="Lin", username="alice")
+        msg = types.SimpleNamespace(
+            id=101, chat_id=-100123, message="hello", out=False, sender_id=9, sender=sender, media=None
+        )
+        data = message_data_from_telethon(message=msg, chat=_channel(), sender_name="")
+        self.assertEqual(data.sender_name, "Alice Lin")
+
+        post = types.SimpleNamespace(
+            id=102, chat_id=-100123, message="news", out=False, sender_id=None, sender=None, post_author="Editor", media=None
+        )
+        data2 = message_data_from_telethon(message=post, chat=_channel(), sender_name="")
+        self.assertEqual(data2.sender_name, "Editor")
+
+        empty = types.SimpleNamespace(
+            id=103, chat_id=-100123, message="anon", out=False, sender_id=None, sender=None, post_author=None, media=None
+        )
+        data3 = message_data_from_telethon(message=empty, chat=_channel(), sender_name="")
+        self.assertEqual(data3.sender_name, "")

@@ -62,6 +62,12 @@ async def search_local_profiles(
             SEARCH_TEXT.ilike(pattern),
         )
     ]
+    ids: Optional[list[uuid.UUID]] = None
+    if account_ids is not None:
+        ids = list(account_ids)
+        if not ids:
+            return []
+        conditions.append(GroupProfile.account_id.in_(ids))
     if only_public:
         conditions.append(GroupProfile.username.is_not(None))
     if only_groups:
@@ -69,11 +75,12 @@ async def search_local_profiles(
         conditions.append(
             or_(GroupProfile.send_permission.is_(None), GroupProfile.send_permission != "restricted")
         )
-    if account_ids is not None:
-        ids = list(account_ids)
-        if not ids:
-            return []
-        conditions.append(GroupProfile.account_id.in_(ids))
+        restricted_chats = select(GroupProfile.tg_chat_id).where(
+            GroupProfile.send_permission == "restricted"
+        )
+        if ids is not None:
+            restricted_chats = restricted_chats.where(GroupProfile.account_id.in_(ids))
+        conditions.append(GroupProfile.tg_chat_id.not_in(restricted_chats))
 
     capped_limit = max(1, min(int(limit), 100))
     fetch_limit = min(capped_limit * 3, 300) if dedupe_by_chat else capped_limit

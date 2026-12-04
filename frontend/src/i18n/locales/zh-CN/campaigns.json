@@ -139,6 +139,7 @@
     "colSpeak": "发言",
     "speakOpen": "可发言",
     "speakRestricted": "禁言",
+    "speakPending": "待审批",
     "speakUnverified": "未校验",
     "warnNoLink": "选中的群既没有邀请链接，也没有公开用户名",
     "warnNoAccount": "先在账号表里勾选至少一个号，或打开「自动挑选账号」",

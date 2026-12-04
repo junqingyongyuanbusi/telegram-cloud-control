@@ -1130,11 +1130,21 @@ class CampaignTasksMixin:
     #: UserBannedInChannel 一类，不在这个列表里，所以不会连累具体某个群。
     _POST_FORBIDDEN_HINTS = (
         "ChatWriteForbiddenError",
+        "ChatGuestSendForbiddenError",
         "UserNotParticipantError",
         "ChannelPrivateError",
         "ChatAdminRequiredError",
         "ChatSendPlainForbiddenError",
         "ChatSendMediaForbiddenError",
+        "ChatSendStickersForbiddenError",
+        "ChatSendGifsForbiddenError",
+        "ChatSendInlineForbiddenError",
+        "ChatSendDocsForbiddenError",
+        "ChatSendPhotosForbiddenError",
+        "ChatSendVideosForbiddenError",
+        "ChatSendPollsForbiddenError",
+        "ChatSendVoicesForbiddenError",
+        "ChatSendRoundvideosForbiddenError",
         "没有在该会话发言的权限",
         "ALLOW_PAYMENT_REQUIRED",
         "TOPIC_CLOSED",
@@ -1201,11 +1211,23 @@ class CampaignTasksMixin:
                 last_verified_at=now,
                 source="message",
             )
-            stmt = stmt.on_conflict_do_update(
-                index_elements=["account_id", "tg_chat_id"],
-                set_={"send_permission": status, "last_verified_at": now},
-            )
+            on_conflict_kwargs: dict[str, Any] = {
+                "index_elements": ["account_id", "tg_chat_id"],
+                "set_": {"send_permission": status, "last_verified_at": now},
+            }
+            if status == "pending":
+                on_conflict_kwargs["where"] = GroupProfile.send_permission.is_distinct_from("restricted")
+            stmt = stmt.on_conflict_do_update(**on_conflict_kwargs)
             await session.execute(stmt)
+            # 群档案按 (account_id, tg_chat_id) 建行：采集号和发送号常常不是同一个号。
+            # 不同步同群的其他行时，群档案列表按语言/人数筛选或去重会继续挑到旧采集行的 open。
+            sync_stmt = update(GroupProfile).where(
+                GroupProfile.tg_chat_id == chat_id,
+                GroupProfile.account_id != account.id,
+            )
+            if status == "pending":
+                sync_stmt = sync_stmt.where(GroupProfile.send_permission.is_distinct_from("restricted"))
+            await session.execute(sync_stmt.values(send_permission=status, last_verified_at=now))
             # 会话表的 tg_chat_id 历史上混入了带标记的负数，三种写法都匹配一遍
             dialog_ids = {chat_id, -chat_id, -1000000000000 - chat_id}
             # 只翻状态不一致的行，避免每次发送都写一条无变化的 UPDATE
@@ -1304,8 +1326,9 @@ class CampaignTasksMixin:
         status: str,
         now: datetime,
     ) -> bool:
-        """按条件更新档案状态，返回是否命中了行。"""
-        stmt = update(GroupProfile).where(GroupProfile.account_id == account.id, clause)
+        """按条件更新同群全部档案行的发言状态，返回是否命中了行。"""
+        del account  # 群级状态跨同群所有账号档案行同步，避免旧采集行继续显示 open
+        stmt = update(GroupProfile).where(clause)
         if status == "pending":
             # 已经确认禁言的群不因为一条待审批申请被降级
             stmt = stmt.where(GroupProfile.send_permission.is_distinct_from("restricted"))

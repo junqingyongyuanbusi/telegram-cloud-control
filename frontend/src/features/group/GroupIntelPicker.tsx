@@ -100,8 +100,10 @@ export default function GroupIntelPickerButton({ fieldName = 'targets' }: { fiel
       render: (value: string | null) =>
         value === 'open' ? (
           <Tag color="green">{t('campaigns:joinAndSend.speakOpen')}</Tag>
+        ) : value === 'pending' ? (
+          <Tag color="gold">{t('campaigns:joinAndSend.speakPending')}</Tag>
         ) : (
-          <Tag>
+          <Tag color={value === 'restricted' ? 'red' : undefined}>
             {value === 'restricted'
               ? t('campaigns:joinAndSend.speakRestricted')
               : t('campaigns:joinAndSend.speakUnverified')}

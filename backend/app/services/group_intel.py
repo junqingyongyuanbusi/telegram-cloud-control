@@ -151,7 +151,24 @@ async def upsert_profile(
     if relevance_score is not None:
         profile.relevance_score = int(relevance_score)
     if send_permission is not None:
-        profile.send_permission = send_permission[:16]
+        # 只读检索（precise_search）看不到付费发言、入群后禁言等真实发信限制：
+        # 如果本行或同群其它档案行已确认 restricted/pending，只读检索不把状态洗回 open。
+        if source == "precise_search" and send_permission == "open":
+            if profile.send_permission in ("restricted", "pending"):
+                send_permission = None
+            else:
+                existing_status = await session.scalar(
+                    select(GroupProfile.send_permission)
+                    .where(
+                        GroupProfile.tg_chat_id == tg_chat_id,
+                        GroupProfile.send_permission.in_(("restricted", "pending")),
+                    )
+                    .limit(1)
+                )
+                if existing_status:
+                    send_permission = existing_status
+        if send_permission is not None:
+            profile.send_permission = send_permission[:16]
     if join_request is not None:
         profile.join_request = bool(join_request)
     if linked_channel_id is not None:

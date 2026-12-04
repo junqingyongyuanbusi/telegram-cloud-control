@@ -139,6 +139,7 @@
     "colSpeak": "Posting",
     "speakOpen": "Can Post",
     "speakRestricted": "Muted",
+    "speakPending": "Pending Approval",
     "speakUnverified": "Unverified",
     "warnNoLink": "Selected groups have neither an invite link nor a public username",
     "warnNoAccount": "Select at least one account in the table, or enable Auto Account Pick",
