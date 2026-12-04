@@ -96,6 +96,10 @@ class BulkPmRequest(BulkScopeRequest, _TextPoolMixin):
     auto_supply: bool = Field(
         default=False, description="选中的号不足时，自动从可用的号里补足（补号只挑状态正常的）"
     )
+    auto_handoff: bool = Field(
+        default=True,
+        description="执行中途账号冻结/失效/长限流或配额耗尽时，自动将剩余目标转派给同分组优先的替补账号",
+    )
     # ---- 内容形态：富文本 / 转发（可隐藏来源）/ 名片 ----
     parse_mode: str = Field(
         default="",
@@ -146,6 +150,10 @@ class GroupBroadcastRequest(BulkScopeRequest, _TextPoolMixin):
     ignore_active_hours: bool = Field(
         default=False,
         description="跳过「活跃时段」闸门（默认 8-24 点）：用户要求立刻发时打开；最小间隔 / 每日配额 / 熔断照常",
+    )
+    auto_handoff: bool = Field(
+        default=True,
+        description="执行中途账号冻结/失效/长限流或配额耗尽时，自动将剩余目标转派给同分组优先的替补账号",
     )
 
 
@@ -207,6 +215,10 @@ class JoinAndSendRequest(BulkScopeRequest):
     auto_verify: bool = Field(default=True, description="加群后自动过入群验证（佩奇 Cap / NuoMi Turnstile）")
     verify_timeout: int = Field(default=150, ge=30, le=600, description="等待验证消息的秒数")
     ignore_active_hours: bool = Field(default=False, description="跳过活跃时段闸门（熔断 / 最小间隔照常）")
+    auto_handoff: bool = Field(
+        default=True,
+        description="执行中途账号冻结/失效/长限流或配额耗尽时，自动将剩余目标转派给同分组优先的替补账号",
+    )
 
     @model_validator(mode="after")
     def _check(self):
@@ -255,6 +267,10 @@ class MaterialSendRequest(BulkScopeRequest):
     verify_timeout: int = Field(default=150, ge=30, le=600, description="等待入群验证消息的秒数")
     join_min_interval: float = Field(default=20.0, ge=5, le=300, description="同一个号两次补加群之间的最小间隔（秒）")
     join_max_interval: float = Field(default=60.0, ge=5, le=600, description="同一个号两次补加群之间的最大间隔（秒）")
+    auto_handoff: bool = Field(
+        default=True,
+        description="执行中途账号冻结/失效/长限流或配额耗尽时，自动将剩余目标转派给同分组优先的替补账号",
+    )
 
     @model_validator(mode="after")
     def _check_target(self):
@@ -324,6 +340,10 @@ class JoinGroupRequest(BulkScopeRequest):
             "忽略活跃时段限制（默认 8-24 点）：勾选后凌晨也能立即加群；"
             "熔断 / 最小间隔 / 每日配额仍然生效"
         ),
+    )
+    auto_handoff: bool = Field(
+        default=True,
+        description="执行中途账号冻结/失效/长限流或配额耗尽时，自动将剩余目标转派给同分组优先的替补账号",
     )
 
     @model_validator(mode="after")

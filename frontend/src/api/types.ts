@@ -1004,6 +1004,7 @@ export interface BulkPmRequest extends CampaignScopeRequest, CampaignDispatchMix
   naturalize?: boolean;
   min_interval?: number;
   max_interval?: number;
+  auto_handoff?: boolean;
 }
 
 export interface GroupBroadcastRequest extends CampaignScopeRequest {
@@ -1013,6 +1014,7 @@ export interface GroupBroadcastRequest extends CampaignScopeRequest {
   naturalize?: boolean;
   /** 忽略活跃时段（默认 8-24 点）限制，凌晨也立即发 */
   ignore_active_hours?: boolean;
+  auto_handoff?: boolean;
 }
 
 export interface MaterialSendRequest extends CampaignScopeRequest, CampaignDispatchMixin {
@@ -1030,6 +1032,7 @@ export interface MaterialSendRequest extends CampaignScopeRequest, CampaignDispa
   verify_timeout?: number;
   join_min_interval?: number;
   join_max_interval?: number;
+  auto_handoff?: boolean;
 }
 
 export interface MaterialCoverageRequest extends CampaignScopeRequest {
@@ -1073,12 +1076,14 @@ export interface JoinAndSendRequest extends CampaignScopeRequest, CampaignDispat
   auto_verify?: boolean;
   verify_timeout?: number;
   ignore_active_hours?: boolean;
+  auto_handoff?: boolean;
 }
 
 export interface JoinGroupRequest extends CampaignScopeRequest {
   target: string;
   /** 忽略活跃时段（默认 8-24 点）限制，凌晨也立即加群 */
   ignore_active_hours?: boolean;
+  auto_handoff?: boolean;
 }
 
 export interface LeaveGroupRequest extends CampaignScopeRequest {

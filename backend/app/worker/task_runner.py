@@ -50,6 +50,7 @@ from app.models import (
 from app.services.inbound import preview_of, publish_message, upsert_dialog
 from app.services.account_label import account_label
 from app.services.feishu_webhook import notify_batch_complete
+from app.services.task_handoff import maybe_handoff_task
 from app.services.throttle import note_flood
 from app.services.username import USERNAME_RULE_TEXT, normalize_username, validate_username
 from app.worker import login as login_flow
@@ -227,10 +228,33 @@ class TaskRunner(CampaignTasksMixin, GroupIntelMixin, OfficialTasksMixin):
                 try:
                     result = await handler(session, task, account)
                 except TaskFailure as exc:
-                    # 在同一个事务里收尾：handler 已经写好的账号状态（冻结 / 要验证码）不能丢
-                    failure = exc
-                    outcome = await self._fail_in_session(session, task, exc)
-                    drop_account_id = task.account_id if exc.release_lease else None
+                    # 在同一个事务里收尾：handler 已经写好的账号状态（冻结 / 要验证码）不能丢；
+                    # 满足自动接力条件时，也在同一事务内把剩余目标转派给替补号，飞书汇总会等子任务跑完。
+                    handoff = await maybe_handoff_task(
+                        session,
+                        task=task,
+                        account=account,
+                        failure=exc,
+                        redis=self.worker.redis,
+                    )
+                    if handoff.handed_off:
+                        failure = TaskFailure(
+                            f"{exc.error}；{handoff.note}",
+                            retryable=False,
+                            release_lease=exc.release_lease,
+                            count_attempt=exc.count_attempt,
+                        )
+                    elif handoff.note and not exc.retryable:
+                        failure = TaskFailure(
+                            f"{exc.error}（{handoff.note}）",
+                            retryable=False,
+                            release_lease=exc.release_lease,
+                            count_attempt=exc.count_attempt,
+                        )
+                    else:
+                        failure = exc
+                    outcome = await self._fail_in_session(session, task, failure)
+                    drop_account_id = task.account_id if failure.release_lease else None
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:  # noqa: BLE001 - 未预期异常也要落库，不能卡 running

@@ -331,7 +331,9 @@
     "dispatchEach": "每个号都发一遍",
     "dispatchRoundRobin": "按账号轮询分配目标",
     "autoSupplyLabel": "无号时自动补号",
-    "autoSupplyTooltip": "可用的号不够承担这批目标时，自动从号池补状态正常的号；补进来的号同样受配额与节流约束"
+    "autoSupplyTooltip": "可用的号不够承担这批目标时，自动从号池补状态正常的号；补进来的号同样受配额与节流约束",
+    "autoHandoffLabel": "异常自动转派",
+    "autoHandoffTooltip": "执行中途账号冻结/失效/掉登录、长限流（>10分钟）或今日配额耗尽时，自动把剩余目标转派给同分组优先的健康替补号（最多连转 3 次，批次冻结 ≥50% 自动熔断）"
   },
   "broadcast": {
     "title": "批量群发",

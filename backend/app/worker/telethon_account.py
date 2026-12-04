@@ -86,6 +86,7 @@ class TaskFailure(RuntimeError):
         requeue_after: Optional[int] = None,
         release_lease: bool = False,
         count_attempt: bool = True,
+        handoff_reason: Optional[str] = None,
     ) -> None:
         super().__init__(error)
         self.error = error
@@ -93,6 +94,7 @@ class TaskFailure(RuntimeError):
         self.requeue_after = requeue_after
         self.release_lease = release_lease
         self.count_attempt = count_attempt
+        self.handoff_reason = handoff_reason
 
 
 # ---------------- 错误映射（纯函数，便于测试） ----------------

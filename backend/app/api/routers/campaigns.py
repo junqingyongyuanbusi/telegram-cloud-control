@@ -580,6 +580,7 @@ async def bulk_pm(
         "contact_phone": payload.contact_phone,
         "contact_first_name": payload.contact_first_name,
         "contact_last_name": payload.contact_last_name,
+        "auto_handoff": payload.auto_handoff,
     }
     await _ensure_material(session, payload.material_id)
     round_robin = payload.dispatch == "round_robin"
@@ -619,6 +620,7 @@ async def group_broadcast(
         "forward_from_message_id": payload.forward_from_message_id,
         "drop_author": payload.drop_author,
         "ignore_active_hours": payload.ignore_active_hours,
+        "auto_handoff": payload.auto_handoff,
     }
     # 目标群：单个（target_group）或多选（target_groups）。多选时按「一个群一批」逐个提交，
     # 每个群都只派给「确实在那个群里」的号——各群的在群号本来就不同。
@@ -684,6 +686,7 @@ async def material_send(
         "verify_timeout": payload.verify_timeout,
         "join_min_interval": payload.join_min_interval,
         "join_max_interval": payload.join_max_interval,
+        "auto_handoff": payload.auto_handoff,
     }
     async def _plan_round_robin(accounts: List[TgAccount]) -> tuple[Dict[uuid.UUID, List[str]], List[str]]:
         return await _assign_targets_for_round_robin(
@@ -816,6 +819,7 @@ async def join_and_send(
         "verify_timeout": payload.verify_timeout,
         "ignore_active_hours": payload.ignore_active_hours,
         "dispatch": payload.dispatch,
+        "auto_handoff": payload.auto_handoff,
     }
     items: List[BulkAccountResult] = [
         _item(account, message=f"今日额度不足（这次动作需要 {quota_cost} 点），额度明天自动恢复")
@@ -936,6 +940,7 @@ async def join_group(
             "verify_timeout": payload.verify_timeout,
             # 用户勾了「忽略活跃时段」：只跳过时段闸门，其余节流照常
             "ignore_active_hours": payload.ignore_active_hours,
+            "auto_handoff": payload.auto_handoff,
         },
         session=session,
         user=user,

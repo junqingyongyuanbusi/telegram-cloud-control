@@ -77,6 +77,7 @@ from app.services.material_pick import MaterialNotFound, resolve_material
 from app.services.inbound import publish_message, upsert_dialog
 from app.services.group_intel import upsert_profile
 from app.services.group_precision import detect_group_language
+from app.services.task_handoff import LONG_FLOOD_THRESHOLD_SECONDS, UNAVAILABLE_STATUSES
 from app.services.throttle import action_cost, allow_action, note_flood, record_action
 from app.worker.handlers import MessageData, persist_message
 from app.worker.entities import FLOOD_ERRORS, resolve_can_send, resolve_chat_entity, resolve_entity
@@ -179,7 +180,11 @@ class CampaignTasksMixin:
         # 没限流就正常发出去、顺带自愈回「正常」——不然它会一直卡着没人管
         if status_value not in (AccountStatus.healthy.value, AccountStatus.limited.value):
             label = ACCOUNT_STATUS_LABELS.get(status_value, status_value)
-            raise TaskFailure(f"账号不是正常状态（当前：{label}），不替它发送", retryable=False)
+            raise TaskFailure(
+                f"账号不是正常状态（当前：{label}），不替它发送",
+                retryable=False,
+                handoff_reason="account_unavailable",
+            )
 
     async def _note_account_status(
         self, session: Any, account: TgAccount, exc: BaseException
@@ -237,19 +242,34 @@ class CampaignTasksMixin:
             retryable=True,
             requeue_after=delay,
             count_attempt=not progress_made if count_attempt is None else count_attempt,
+            handoff_reason="long_flood" if delay > LONG_FLOOD_THRESHOLD_SECONDS else None,
         )
 
     async def _halt_if_blocked(self, session: Any, task: Task, account: TgAccount) -> None:
-        """逐目标循环的下一轮先看号还能不能用：冻结/失效就停手，限流就等冷却。
+        """逐目标循环的下一轮先看号还能不能用：冻结/失效/掉登录就停手，限流就等冷却。
 
         单目标失败里遇到 PeerFlood / 冻结会就地写回账号状态；继续把剩余目标打完
         只会白撞一连串必败请求，还会把「号被冻结」淹没在几十条目标错误里。
         """
         status_value = _status_value(account.status)
         if status_value == AccountStatus.frozen.value:
-            raise TaskFailure("该号已被 Telegram 冻结，剩余目标未执行（换号后重试）", retryable=False)
-        if status_value == AccountStatus.dead.value:
-            raise TaskFailure("该号已失效，剩余目标未执行", retryable=False)
+            raise TaskFailure(
+                "该号已被 Telegram 冻结，剩余目标未执行（换号后重试）",
+                retryable=False,
+                handoff_reason="account_unavailable",
+            )
+        if status_value in (
+            AccountStatus.dead.value,
+            AccountStatus.invalid.value,
+            AccountStatus.needs_code.value,
+            AccountStatus.disabled.value,
+        ):
+            label = ACCOUNT_STATUS_LABELS.get(status_value, status_value)
+            raise TaskFailure(
+                f"该号已不可用（当前：{label}），剩余目标未执行",
+                retryable=False,
+                handoff_reason="account_unavailable",
+            )
         if status_value != AccountStatus.limited.value:
             return
         now = datetime.now(timezone.utc)
@@ -267,7 +287,12 @@ class CampaignTasksMixin:
             detail=f"账号被限流，{delay} 秒后继续剩余目标",
             flood_until=account.flood_until.isoformat() if account.flood_until else "",
         )
-        raise TaskFailure(f"账号被限流，{delay} 秒后继续剩余目标", retryable=True, requeue_after=delay)
+        raise TaskFailure(
+            f"账号被限流，{delay} 秒后继续剩余目标",
+            retryable=True,
+            requeue_after=delay,
+            handoff_reason="long_flood" if delay > LONG_FLOOD_THRESHOLD_SECONDS else None,
+        )
 
     async def _throttle_gate(
         self,
@@ -305,10 +330,17 @@ class CampaignTasksMixin:
                     "retry_after": decision.retry_after,
                 },
             )
+            retry_after = max(5, int(decision.retry_after))
+            handoff_reason = None
+            if "配额" in decision.reason or "额度" in decision.reason:
+                handoff_reason = "daily_quota"
+            elif ("熔断" in decision.reason or "冷却" in decision.reason) and retry_after > LONG_FLOOD_THRESHOLD_SECONDS:
+                handoff_reason = "long_flood"
             raise TaskFailure(
                 f"节流拦下：{decision.reason}",
                 retryable=True,
-                requeue_after=max(5, int(decision.retry_after)),
+                requeue_after=retry_after,
+                handoff_reason=handoff_reason,
             )
 
     async def _throttle_record(
@@ -709,6 +741,7 @@ class CampaignTasksMixin:
             f"该号今日已达发送配额（{sent_today}/{quota} 条），顺延到明天继续",
             retryable=True,
             requeue_after=wait,
+            handoff_reason="daily_quota",
         )
 
     async def _bulk_pm(self, session: Any, task: Task, account: Optional[TgAccount]) -> dict:
@@ -765,14 +798,23 @@ class CampaignTasksMixin:
                         },
                         progress_made=index > start_index,
                     ) from exc
+                # 号本身出问题（PeerFlood / 冻结 / 掉登录）先写回状态；若号已不可用，
+                # 不把当前这条因号故障中断的目标算进已完成断点，立刻收口并交给自动接力重发它。
+                if not isinstance(exc, TaskFailure):
+                    await self._note_account_status(session, account, exc)
+                if _status_value(account.status) in UNAVAILABLE_STATUSES:
+                    await self._report_progress(
+                        session, task, stage="sending",
+                        detail=f"账号异常中断（已发 {sent}/{len(targets)}）",
+                        sent=sent, failed=failed, total=len(targets), flood_until="",
+                        bulk_pm_checkpoint=True, results=list(results),
+                    )
+                    await self._halt_if_blocked(session, task, account)
                 failed += 1
                 error = exc.error if isinstance(exc, TaskFailure) else describe_exception(exc)
                 row = {"target": raw, "sent": False, "error": error}
                 failures.append(row)
                 results.append(row)
-                # 号本身出问题（PeerFlood / 冻结）就地写回状态，别让界面继续显示「正常」
-                if not isinstance(exc, TaskFailure):
-                    await self._note_account_status(session, account, exc)
             await self._report_progress(
                 session, task, stage="sending",
                 detail=f"已发 {sent}/{len(targets)}：{raw}",
@@ -1063,12 +1105,20 @@ class CampaignTasksMixin:
                         session, account, raw, getattr(exc, "chat", None) or entity, exc
                     )
                 else:
+                    await self._note_account_status(session, account, exc)
+                    if _status_value(account.status) in UNAVAILABLE_STATUSES:
+                        # 账号冻结/失效导致当前目标未发出：不推进断点，立刻中断让替补号从这条开始接力
+                        await self._report_progress(
+                            session, task, stage="sending", detail=f"账号异常中断（已发 {sent}/{len(raw_targets)}）",
+                            sent=sent, failed=failed, total=len(raw_targets), flood_until="",
+                            material_send_checkpoint=True, results=list(results),
+                        )
+                        await self._halt_if_blocked(session, task, account)
                     failed += 1
                     error = exc.error if isinstance(exc, TaskFailure) else describe_exception(exc)
                     result = {"target": raw, "sent": False, "error": error}
                     failures.append(result)
                     results.append(result)
-                    await self._note_account_status(session, account, exc)
                     await self._remember_target_status(session, account, raw, entity, exc)
             else:
                 sent += 1
@@ -1530,6 +1580,14 @@ class CampaignTasksMixin:
                         progress_made=index > start_index,
                     ) from exc
                 await self._apply_status(session, account, exc)
+                if _status_value(account.status) in UNAVAILABLE_STATUSES:
+                    await self._report_progress(
+                        session, task, stage="joining",
+                        detail=f"账号异常中断（已处理 {len(results)}/{len(raw_targets)}）",
+                        joined=joined, already=already, total=len(raw_targets), flood_until="",
+                        join_group_checkpoint=True, results=list(results),
+                    )
+                    await self._halt_if_blocked(session, task, account)
                 await self._remember_target_status(session, account, target, None, exc)
                 results.append({"target": target, "joined": False, "error": describe_exception(exc)})
                 if joined == 0 and len(results) == len(raw_targets):
@@ -1835,6 +1893,14 @@ class CampaignTasksMixin:
                         progress_made=processed_in_run > 0 or joined + already > 0,
                     ) from exc
                 await self._apply_status(session, account, exc)
+                if _status_value(account.status) in UNAVAILABLE_STATUSES:
+                    await self._report_progress(
+                        session, task, stage="joining",
+                        detail=f"账号异常中断：{target}",
+                        flood_until="",
+                        **_join_send_checkpoint(),
+                    )
+                    await self._halt_if_blocked(session, task, account)
                 await self._remember_target_status(session, account, target, None, exc)
                 item["error"] = describe_exception(exc)
                 results.append(item)
@@ -1931,6 +1997,14 @@ class CampaignTasksMixin:
                         progress_made=processed_in_run > 0 or joined + already > 0,
                     ) from exc
                 await self._apply_status(session, account, exc)
+                if _status_value(account.status) in UNAVAILABLE_STATUSES:
+                    await self._report_progress(
+                        session, task, stage="sending",
+                        detail=f"账号异常中断：{target}",
+                        flood_until="",
+                        **_join_send_checkpoint(),
+                    )
+                    await self._halt_if_blocked(session, task, account)
                 item["error"] = describe_exception(exc)
             results.append(item)
             processed_in_run += 1

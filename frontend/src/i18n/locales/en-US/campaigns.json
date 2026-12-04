@@ -331,7 +331,9 @@
     "dispatchEach": "Every account sends to all",
     "dispatchRoundRobin": "Round-robin targets across accounts",
     "autoSupplyLabel": "Auto-Replenish Accounts",
-    "autoSupplyTooltip": "Automatically pulls healthy accounts from the pool when available accounts are insufficient; replenished accounts still follow quotas and throttling"
+    "autoSupplyTooltip": "Automatically pulls healthy accounts from the pool when available accounts are insufficient; replenished accounts still follow quotas and throttling",
+    "autoHandoffLabel": "Auto Handoff on Failure",
+    "autoHandoffTooltip": "When an account is frozen/invalid/logged out, hits a long FloodWait (>10m), or exhausts its daily quota mid-task, remaining targets are automatically handed off to another healthy account (same group first; max 3 hops; pauses if ≥50% of batch accounts freeze)"
   },
   "broadcast": {
     "title": "Group Broadcast",

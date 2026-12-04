@@ -1131,6 +1131,7 @@ function JoinAndSendTab({ initialTargets = [] }: { initialTargets?: string[] }) 
       auto_verify: true,
       verify_timeout: Number(values.verify_timeout ?? 150),
       ignore_active_hours: Boolean(values.ignore_active_hours),
+      auto_handoff: values.auto_handoff !== false,
     };
     setSubmitting(true);
     try {
@@ -1163,6 +1164,7 @@ function JoinAndSendTab({ initialTargets = [] }: { initialTargets?: string[] }) 
           delay_after_join: 0,
           verify_timeout: 150,
           ignore_active_hours: false,
+          auto_handoff: true,
         }}
         onFinish={(values) => void onFinish(values)}
       >
@@ -1257,6 +1259,14 @@ function JoinAndSendTab({ initialTargets = [] }: { initialTargets?: string[] }) 
                         checkedChildren={t('campaigns:joinAndSend.switchNow')}
                         unCheckedChildren={t('campaigns:joinAndSend.switchByWindow')}
                       />
+                    </Form.Item>
+                    <Form.Item
+                      label={t('campaigns:bulkPm.autoHandoffLabel')}
+                      name="auto_handoff"
+                      valuePropName="checked"
+                      tooltip={t('campaigns:bulkPm.autoHandoffTooltip')}
+                    >
+                      <Switch />
                     </Form.Item>
                   </div>
                 ),
@@ -2069,6 +2079,7 @@ export default function Campaigns() {
             send_window: String(values.send_window ?? '').trim(),
             daily_quota: Number(values.daily_quota ?? 0),
             auto_supply: Boolean(values.auto_supply),
+            auto_handoff: values.auto_handoff !== false,
             // 内容形态：富文本 / 转发（可隐藏来源）
             parse_mode: String(values.parse_mode ?? '').trim(),
             forward_from_chat_id: values.forward_from_chat_id ?? null,
@@ -2217,6 +2228,16 @@ export default function Campaigns() {
             >
               <Switch />
             </Form.Item>
+            <Form.Item
+              label={t('bulkPm.autoHandoffLabel')}
+              name="auto_handoff"
+              valuePropName="checked"
+              initialValue={true}
+              className="tg-field-switch tg-pm-supply"
+              tooltip={t('bulkPm.autoHandoffTooltip')}
+            >
+              <Switch />
+            </Form.Item>
           </div>
         </ActionTab>
       ),
@@ -2247,6 +2268,7 @@ export default function Campaigns() {
             only_members: values.only_members !== false,
             // 跳过「活跃时段」闸门：最小间隔 / 每日配额 / 熔断照常
             ignore_active_hours: Boolean(values.ignore_active_hours),
+            auto_handoff: values.auto_handoff !== false,
           })}
           submit={(payload) => campaignApi.groupBroadcast(payload as unknown as GroupBroadcastRequest)}
           scheduleAction="group_broadcast"
@@ -2297,6 +2319,16 @@ export default function Campaigns() {
           >
             <Switch checkedChildren={t('joinAndSend.switchNow')} unCheckedChildren={t('joinAndSend.switchByWindow')} />
           </Form.Item>
+          <Form.Item
+            label={t('bulkPm.autoHandoffLabel')}
+            name="auto_handoff"
+            valuePropName="checked"
+            initialValue={true}
+            className="tg-bc-toggle"
+            tooltip={t('bulkPm.autoHandoffTooltip')}
+          >
+            <Switch />
+          </Form.Item>
         </ActionTab>
       ),
     },
@@ -2330,6 +2362,7 @@ export default function Campaigns() {
               send_window: String(values.send_window ?? '').trim(),
               daily_quota: Number(values.daily_quota ?? 0),
               auto_supply: Boolean(values.auto_supply),
+              auto_handoff: values.auto_handoff !== false,
               // 内容形态：富文本 / 转发（可隐藏来源）
               parse_mode: String(values.parse_mode ?? '').trim(),
               forward_from_chat_id: values.forward_from_chat_id ?? null,
@@ -2410,6 +2443,16 @@ export default function Campaigns() {
           >
             <Switch />
           </Form.Item>
+          <Form.Item
+            label={t('bulkPm.autoHandoffLabel')}
+            name="auto_handoff"
+            valuePropName="checked"
+            initialValue={true}
+            className="tg-mat-join-missing"
+            tooltip={t('bulkPm.autoHandoffTooltip')}
+          >
+            <Switch />
+          </Form.Item>
           <div className="tg-form-group-title">{t('materialSend.groupRhythm')}</div>
           <div className="tg-form-grid tg-mat-rhythm">
             <Form.Item label={t('materialSend.minInterval')} name="min_interval" initialValue={3}>
@@ -2458,6 +2501,7 @@ export default function Campaigns() {
             drop_author: Boolean(values.drop_author),
             // 忽略活跃时段：凌晨也立即加群（熔断 / 最小间隔 / 每日配额照常）
             ignore_active_hours: Boolean(values.ignore_active_hours),
+            auto_handoff: values.auto_handoff !== false,
           })}
           submit={(payload) => campaignApi.joinGroup(payload as unknown as JoinGroupRequest)}
           initialValues={syncedJoinTargets.length ? { targets: syncedJoinTargets.join('\n') } : undefined}
@@ -2520,6 +2564,16 @@ export default function Campaigns() {
             tooltip={t('join.ignoreActiveHoursTooltip')}
           >
             <Switch checkedChildren={t('joinAndSend.switchNow')} unCheckedChildren={t('joinAndSend.switchByWindow')} />
+          </Form.Item>
+          <Form.Item
+            label={t('bulkPm.autoHandoffLabel')}
+            name="auto_handoff"
+            valuePropName="checked"
+            initialValue={true}
+            className="tg-field-switch"
+            tooltip={t('bulkPm.autoHandoffTooltip')}
+          >
+            <Switch />
           </Form.Item>
         </ActionTab>
       ),
