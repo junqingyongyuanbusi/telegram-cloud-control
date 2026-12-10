@@ -291,6 +291,62 @@ class DailySummaryRenderTests(unittest.TestCase):
         self.assertIn("覆盖范围：未标注 · 语言：未标注", report.text)
 
 
+class DailySummaryDbQueryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_build_geo_lookup_and_health_sql_use_valid_orm_columns(self) -> None:
+        dialog_id = uuid.uuid4()
+        executed_stmts: list[str] = []
+
+        class _FakeResult:
+            def __init__(self, rows):
+                self._rows = rows
+
+            def all(self):
+                return self._rows
+
+        class _FakeSession:
+            async def execute(self, stmt):
+                sql = str(stmt)
+                executed_stmts.append(sql)
+                if "FROM dialogs" in sql:
+                    return _FakeResult([(dialog_id, -100123456789)])
+                if "FROM group_profiles" in sql:
+                    return _FakeResult(
+                        [
+                            (123456789, "ru_group", "https://t.me/+AbCdEf123", "RU", "ru"),
+                        ]
+                    )
+                if "FROM tg_accounts" in sql:
+                    return _FakeResult([("healthy", 13)])
+                return _FakeResult([])
+
+            async def scalar(self, stmt):
+                executed_stmts.append(str(stmt))
+                return 0
+
+        fake_session = _FakeSession()
+        tasks = [
+            _task(
+                task_type=TaskType.material_send,
+                dialog_id=dialog_id,
+                payload={"targets": ["@ru_group", "https://t.me/+AbCdEf123", -100123456789]},
+            )
+        ]
+        lookup = await ds._build_geo_lookup(fake_session, tasks)
+        self.assertEqual(lookup.lookup_token(-100123456789), ("RU", "ru"))
+        self.assertEqual(lookup.lookup_token("@ru_group"), ("RU", "ru"))
+        self.assertEqual(lookup.lookup_token("https://t.me/+AbCdEf123"), ("RU", "ru"))
+        self.assertEqual(lookup.lookup_token(dialog_id), ("RU", "ru"))
+
+        health = await ds._query_daily_account_health(
+            fake_session,
+            day_start_utc=datetime(2026, 12, 10, 0, 0, tzinfo=CST).astimezone(timezone.utc),
+            window_end_utc=datetime(2026, 12, 10, 21, 0, tzinfo=CST).astimezone(timezone.utc),
+            publish_account_ids={uuid.uuid4()},
+        )
+        self.assertEqual((health.normal, health.abnormal, health.today_abnormal), (13, 0, 0))
+        self.assertTrue(any("group_profiles.invite_link" in s for s in executed_stmts))
+
+
 class DailySummarySchedulerTests(unittest.IsolatedAsyncioTestCase):
     def test_should_trigger_window_in_cst(self) -> None:
         with (

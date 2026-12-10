@@ -334,10 +334,11 @@ async def _build_geo_lookup(session: Any, tasks: Iterable[Task]) -> _GeoLookup:
         conditions.append(GroupProfile.tg_chat_id.in_(chat_ids))
     if usernames:
         conditions.append(func.lower(GroupProfile.username).in_(usernames))
-    if invite_hashes:
-        conditions.append(GroupProfile.invite_hash.in_(invite_hashes))
     if invite_links:
         conditions.append(func.lower(GroupProfile.invite_link).in_(invite_links))
+    for h in list(invite_hashes)[:50]:
+        escaped = h.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        conditions.append(GroupProfile.invite_link.ilike(f"%{escaped}%", escape="\\"))
     if not conditions:
         return lookup
 
@@ -346,7 +347,6 @@ async def _build_geo_lookup(session: Any, tasks: Iterable[Task]) -> _GeoLookup:
             select(
                 GroupProfile.tg_chat_id,
                 GroupProfile.username,
-                GroupProfile.invite_hash,
                 GroupProfile.invite_link,
                 GroupProfile.country,
                 GroupProfile.language,
@@ -359,7 +359,7 @@ async def _build_geo_lookup(session: Any, tasks: Iterable[Task]) -> _GeoLookup:
             return country, lang
         return existing[0] or country, existing[1] or lang
 
-    for tg_cid, uname, ihash, ilink, country_raw, lang_raw in rows:
+    for tg_cid, uname, ilink, country_raw, lang_raw in rows:
         country = _clean_country(country_raw)
         lang = _clean_lang(lang_raw)
         if not country and lang in _UNAMBIGUOUS_LANG_COUNTRY:
@@ -373,14 +373,21 @@ async def _build_geo_lookup(session: Any, tasks: Iterable[Task]) -> _GeoLookup:
             u = str(uname).strip().lstrip("@").lower()
             if u:
                 lookup.by_username[u] = _merge(lookup.by_username.get(u), country, lang)
-        if ihash:
-            h = str(ihash).strip()
-            if h:
-                lookup.by_invite_hash[h] = _merge(lookup.by_invite_hash.get(h), country, lang)
         if ilink:
             lk = str(ilink).strip().lower()
             if lk:
                 lookup.by_invite_link[lk] = _merge(lookup.by_invite_link.get(lk), country, lang)
+                parsed_hashes: set[str] = set()
+                _parse_target_token(
+                    ilink,
+                    chat_ids=set(),
+                    usernames=set(),
+                    invite_hashes=parsed_hashes,
+                    invite_links=set(),
+                    dialog_ids=set(),
+                )
+                for h in parsed_hashes:
+                    lookup.by_invite_hash[h] = _merge(lookup.by_invite_hash.get(h), country, lang)
 
     for did, cid in dialog_to_chat.items():
         for variant in _chat_id_variants(cid):
