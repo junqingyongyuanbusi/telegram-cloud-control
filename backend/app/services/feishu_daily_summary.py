@@ -835,19 +835,29 @@ def render_daily_summary(report: DailySummaryReport) -> str:
         lines.append("分地区：")
         known_regions.sort(key=lambda r: (-r.total, -r.succeeded, _country_label(r.code)))
         top_regions = known_regions[:_MAX_REGION_LINES]
-        overflow = known_regions[_MAX_REGION_LINES:] + unknown_regions
+        overflow_known = known_regions[_MAX_REGION_LINES:]
         for item in top_regions:
             lines.append(_format_region_line(_country_label(item.code), item))
-        if overflow:
+        if overflow_known:
             other = RegionStats(code="OTHER")
-            for item in overflow:
+            for item in overflow_known:
                 other.total += item.total
                 other.succeeded += item.succeeded
                 other.failed += item.failed
                 other.pending_approval += item.pending_approval
                 other.in_progress += item.in_progress
                 other.cancelled += item.cancelled
-            lines.append(_format_region_line("其他", other))
+            lines.append(_format_region_line("其他地区", other))
+        if unknown_regions:
+            unlabeled = RegionStats(code="")
+            for item in unknown_regions:
+                unlabeled.total += item.total
+                unlabeled.succeeded += item.succeeded
+                unlabeled.failed += item.failed
+                unlabeled.pending_approval += item.pending_approval
+                unlabeled.in_progress += item.in_progress
+                unlabeled.cancelled += item.cancelled
+            lines.append(_format_region_line("未标注地区", unlabeled))
 
     lines.append(health_line)
 

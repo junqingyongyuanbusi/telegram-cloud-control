@@ -266,7 +266,7 @@ class DailySummaryRenderTests(unittest.TestCase):
         self.assertEqual(report.unfinished, 4)
         self.assertIn("· 印尼：2/3（待审批 1）", report.text)
         self.assertIn("· 俄罗斯：1/2（失败 1）", report.text)
-        self.assertIn("· 其他：", report.text)
+        self.assertIn("· 其他地区：", report.text)
         self.assertIn("账号健康：85% · 正常 11 个 · 不正常 2 个（今日新增异常 2 个）", report.text)
         self.assertIn("当日剩余：4 未完成（含待审批 1 · 进行中 1 · 已取消 1）", report.text)
 
