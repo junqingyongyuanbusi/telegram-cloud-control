@@ -28,18 +28,18 @@ for sentinel in MERGE_HEAD REBASE_HEAD CHERRY_PICK_HEAD REVERT_HEAD rebase-merge
   fi
 done
 
-# 2) git commit --amend 跳过
-pid="$PPID"
-for _ in 1 2 3; do
-  [ -z "$pid" ] || [ "$pid" = "1" ] && break
-  cmd="$(ps -o args= -p "$pid" 2>/dev/null || true)"
-  case "$cmd" in
-    *--amend*)
-      exit 0
-      ;;
-  esac
-  pid="$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ' || true)"
-done
+if [ -x "$REPO_ROOT/backend/.venv/bin/python" ]; then
+  PY="$REPO_ROOT/backend/.venv/bin/python"
+elif command -v python3 >/dev/null 2>&1; then
+  PY="$(command -v python3)"
+else
+  exit 0
+fi
+
+# 2) git commit --amend 跳过（解析真实 argv，不会被 -m 正文中的 --amend 字样误导）
+if "$PY" "$REPO_ROOT/scripts/bump_version.py" --check-amend "$PPID"; then
+  exit 0
+fi
 
 # 优先读取本次提交索引中的 VERSION（兼容普通提交与按路径提交），读不到再回退工作区 VERSION
 VERSION="$(git show :VERSION 2>/dev/null | tr -d '[:space:]' || true)"
@@ -47,14 +47,6 @@ if [ -z "$VERSION" ] && [ -f "$REPO_ROOT/VERSION" ]; then
   VERSION="$(tr -d '[:space:]' < "$REPO_ROOT/VERSION")"
 fi
 if [ -z "$VERSION" ]; then
-  exit 0
-fi
-
-if [ -x "$REPO_ROOT/backend/.venv/bin/python" ]; then
-  PY="$REPO_ROOT/backend/.venv/bin/python"
-elif command -v python3 >/dev/null 2>&1; then
-  PY="$(command -v python3)"
-else
   exit 0
 fi
 

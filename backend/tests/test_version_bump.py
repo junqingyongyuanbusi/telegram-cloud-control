@@ -170,6 +170,17 @@ class TestGitHooksIntegration(unittest.TestCase):
             "v0.7.02：半角冒号规整",
         )
 
+    def test_commit_message_containing_amend_text_still_bumps_and_prefixes(self) -> None:
+        (self.tmp / "a.txt").write_text("a1\n", encoding="utf-8")
+        self._git("add", "a.txt")
+        self._git("commit", "-q", "-m", "说明 --amend 场景", "-m", "正文提到 --amend 不应误跳过钩子")
+
+        self.assertEqual(self._git("show", "HEAD:VERSION").stdout.strip(), "0.7.01")
+        self.assertEqual(
+            self._git("log", "-1", "--pretty=format:%s").stdout.strip(),
+            "v0.7.01：说明 --amend 场景",
+        )
+
     def test_amend_and_skip_env_and_manual_version(self) -> None:
         (self.tmp / "a.txt").write_text("a1\n", encoding="utf-8")
         self._git("add", "a.txt")

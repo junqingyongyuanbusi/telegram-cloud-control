@@ -15,8 +15,12 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
 import json
+import os
 import re
+import struct
+import subprocess
 import sys
 from pathlib import Path
 from typing import List, Tuple
@@ -150,6 +154,132 @@ def apply_version(
     return touched
 
 
+def _read_process_argv(pid: int) -> List[str]:
+    """读取指定进程的真实 argv 列表（不依赖字符串拆分，避免被 -m 正文里的字样误导）。"""
+    if pid <= 1:
+        return []
+    if sys.platform.startswith("linux"):
+        try:
+            raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+            return [part.decode("utf-8", "replace") for part in raw.split(b"\x00") if part]
+        except OSError:
+            return []
+    if sys.platform == "darwin":
+        try:
+            libc = ctypes.CDLL("/usr/lib/libc.dylib")
+            ctl_kern, kern_procargs2 = 1, 49
+            mib = (ctypes.c_int * 3)(ctl_kern, kern_procargs2, pid)
+            size = ctypes.c_size_t(0)
+            if libc.sysctl(mib, 3, None, ctypes.byref(size), None, 0) != 0 or size.value == 0:
+                return []
+            buf = ctypes.create_string_buffer(size.value)
+            if libc.sysctl(mib, 3, buf, ctypes.byref(size), None, 0) != 0:
+                return []
+            raw = buf.raw[: size.value]
+            if len(raw) < 4:
+                return []
+            argc = struct.unpack("i", raw[:4])[0]
+            idx = raw.find(b"\x00", 4)
+            if idx == -1:
+                return []
+            while idx < len(raw) and raw[idx] == 0:
+                idx += 1
+            args: List[str] = []
+            for _ in range(argc):
+                end = raw.find(b"\x00", idx)
+                if end == -1:
+                    break
+                args.append(raw[idx:end].decode("utf-8", "replace"))
+                idx = end + 1
+            return args
+        except OSError:
+            return []
+    return []
+
+
+def _parent_pid(pid: int) -> int:
+    if pid <= 1:
+        return 0
+    if sys.platform.startswith("linux"):
+        try:
+            stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+            after_comm = stat.rsplit(")", 1)[1].split()
+            return int(after_comm[1])
+        except (OSError, IndexError, ValueError):
+            return 0
+    try:
+        out = subprocess.check_output(["ps", "-o", "ppid=", "-p", str(pid)], text=True).strip()
+        return int(out) if out else 0
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return 0
+
+
+def _argv_has_commit_amend(argv: List[str]) -> bool:
+    """判断一条 git commit 命令的 argv 中是否真正传入了 --amend 选项（忽略 -m 等选项值与 -- 后路径）。"""
+    if not argv:
+        return False
+    exe = os.path.basename(argv[0])
+    if exe == "git-commit":
+        rest = argv[1:]
+    elif exe == "git":
+        # 找到子命令 "commit"（跳过 git 全局选项）
+        rest = []
+        i = 1
+        git_opts_with_value = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env"}
+        while i < len(argv):
+            tok = argv[i]
+            if tok in git_opts_with_value:
+                i += 2
+                continue
+            if tok.startswith("-"):
+                i += 1
+                continue
+            if tok == "commit":
+                rest = argv[i + 1 :]
+            break
+        if not rest:
+            return False
+    else:
+        return False
+
+    commit_opts_with_value = {
+        "-m", "--message",
+        "-F", "--file",
+        "-C", "--reuse-message",
+        "-c", "--reedit-message",
+        "-t", "--template",
+        "--author", "--date", "--cleanup", "--untracked-files",
+        "--fixup", "--squash", "--trailer",
+    }
+    i = 0
+    while i < len(rest):
+        tok = rest[i]
+        if tok == "--":
+            return False
+        if tok == "--amend":
+            return True
+        if tok in commit_opts_with_value:
+            i += 2
+            continue
+        i += 1
+    return False
+
+
+def is_git_amend(start_pid: int) -> bool:
+    """从调用钩子的父进程向上查最多 4 层，精准识别本次是否为 git commit --amend。"""
+    pid = start_pid
+    for _ in range(4):
+        if pid <= 1:
+            break
+        argv = _read_process_argv(pid)
+        if argv:
+            exe = os.path.basename(argv[0])
+            if exe in ("git", "git-commit"):
+                return _argv_has_commit_amend(argv)
+        pid = _parent_pid(pid)
+    return False
+
+
 def main(argv: List[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="wikifxtg云控版本号管理工具")
     parser.add_argument("--root", type=Path, default=ROOT, help="仓库根目录（默认自动定位）")
@@ -159,6 +289,13 @@ def main(argv: List[str] | None = None) -> int:
     group.add_argument("--next", action="store_true", help="按规则递增版本号并写回文件")
     group.add_argument("--print-next", action="store_true", help="仅打印下一个版本号，不写文件")
     group.add_argument("--set", dest="set_version", metavar="VER", help="手动设置指定版本号（如 0.7.0 或 0.8.0）")
+    group.add_argument(
+        "--check-amend",
+        dest="check_amend_pid",
+        type=int,
+        metavar="PID",
+        help="检查给定父进程链是否为 git commit --amend（是返回 0，否返回 1）",
+    )
     parser.add_argument(
         "--sync-frontend",
         action="store_true",
@@ -173,6 +310,9 @@ def main(argv: List[str] | None = None) -> int:
     )
     parser.add_argument("--list-changed", action="store_true", help="逐行打印实际修改的相对路径（供 git hook 使用）")
     args = parser.parse_args(argv)
+
+    if args.check_amend_pid is not None:
+        return 0 if is_git_amend(args.check_amend_pid) else 1
 
     root: Path = args.root.resolve()
     current = args.from_version.strip() if args.from_version else read_version_file(root)
