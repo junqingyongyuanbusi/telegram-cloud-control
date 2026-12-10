@@ -125,6 +125,12 @@ class Settings(BaseSettings):
     feishu_bitable_enabled: bool = True
     # 批次跑完后往这个群机器人 webhook 推一条汇总；为空时静默关闭
     feishu_batch_webhook_url: str = ""
+    # 每日发布总结（东八区定时汇总推送）；webhook 留空时默认复用 feishu_batch_webhook_url
+    feishu_daily_summary_enabled: bool = True
+    feishu_daily_summary_webhook_url: str = ""
+    feishu_daily_summary_time: str = "21:00"
+    feishu_daily_summary_tz: str = "Asia/Shanghai"
+    feishu_daily_summary_grace_minutes: int = 60
     # 列名沿用表格里的表头；改表格列名时同步改这里
     feishu_field_time: str = "时间"
     feishu_field_trace: str = "追参编号"

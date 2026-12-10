@@ -15,14 +15,15 @@ from __future__ import annotations
 import logging
 import math
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, Awaitable, Callable, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
+from pydantic import BaseModel
 from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import get_current_user, get_session, visible_account_ids
+from app.api.deps import get_current_user, get_session, require_admin, visible_account_ids
 from app.api.routers.accounts_bulk import scope_clause
 from app.api.routers import enum_value, publish_task_safely
 from app.api.routers.accounts_bulk import _resolve_accounts
@@ -76,6 +77,12 @@ from app.schemas.campaign import (
     ScheduleUpdateRequest,
 )
 from app.services.campaign_scheduler import fire_schedule, initial_next_run, next_daily_run
+from app.services.feishu_daily_summary import (
+    generate_daily_summary,
+    is_sent_for_date,
+    resolve_webhook_url,
+    send_daily_summary,
+)
 from app.services.feishu_webhook import notify_batch_complete
 from app.services.material_pick import MaterialNotFound, resolve_material
 
@@ -1644,3 +1651,91 @@ async def run_schedule_now(
     await fire_schedule(session, row, manual=True)
     await session.refresh(row)
     return _schedule_out(row, {user.id: user.username})
+
+
+# ---------------------------------------------------------------- 每日发布总结（飞书 21:00）
+
+
+class DailySummarySendRequest(BaseModel):
+    date: Optional[str] = None
+    mark_sent: bool = False
+
+
+def _parse_optional_date(raw: Optional[str]) -> Optional[date]:
+    if not raw or not raw.strip():
+        return None
+    try:
+        return date.fromisoformat(raw.strip())
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"日期格式应为 YYYY-MM-DD：{raw!r}",
+        ) from exc
+
+
+@router.get("/daily-summary/preview", summary="预览每日发布总结（不发送飞书）")
+async def preview_daily_summary(
+    report_date: Optional[str] = Query(default=None, alias="date", description="统计日期 YYYY-MM-DD，默认东八区今天"),
+    session: AsyncSession = Depends(get_session),
+    _: User = Depends(require_admin),
+) -> dict:
+    parsed_date = _parse_optional_date(report_date)
+    report = await generate_daily_summary(session, target_date=parsed_date)
+    sent_today = await is_sent_for_date(report.report_date)
+    return {
+        "date": report.report_date.isoformat(),
+        "timezone": report.tz_name,
+        "window_start": report.window_start.isoformat(),
+        "window_end": report.window_end.isoformat(),
+        "webhook_configured": bool(resolve_webhook_url()),
+        "sent_today": sent_today,
+        "batch_total": report.batch_total,
+        "batches_completed": report.batches_completed,
+        "batches_in_progress": report.batches_in_progress,
+        "batches_cancelled": report.batches_cancelled,
+        "target_total": report.target_total,
+        "succeeded": report.succeeded,
+        "failed": report.failed,
+        "pending_approval": report.pending_approval,
+        "in_progress_items": report.in_progress_items,
+        "cancelled_items": report.cancelled_items,
+        "unfinished": report.unfinished,
+        "regions": report.regions,
+        "languages": report.languages,
+        "text": report.text,
+    }
+
+
+@router.post("/daily-summary/send", summary="手动推送每日发布总结到飞书")
+async def trigger_daily_summary_send(
+    payload: Optional[DailySummarySendRequest] = None,
+    session: AsyncSession = Depends(get_session),
+    user: User = Depends(require_admin),
+) -> dict:
+    """管理员手动测试推送；默认 mark_sent=False，不占用当天 21:00 自动推送名额。"""
+    req = payload or DailySummarySendRequest()
+    parsed_date = _parse_optional_date(req.date)
+    if not resolve_webhook_url():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="未配置飞书 Webhook（FEISHU_DAILY_SUMMARY_WEBHOOK_URL / FEISHU_BATCH_WEBHOOK_URL）",
+        )
+    sent, report = await send_daily_summary(
+        target_date=parsed_date,
+        claim_dedupe=bool(req.mark_sent),
+    )
+    await write_audit(
+        session,
+        action="campaign.daily_summary_send",
+        user_id=user.id,
+        target_type="feishu_daily_summary",
+        target_id=report.report_date.isoformat(),
+        detail={"sent": sent, "mark_sent": bool(req.mark_sent), "batch_total": report.batch_total},
+    )
+    await session.commit()
+    return {
+        "sent": sent,
+        "date": report.report_date.isoformat(),
+        "mark_sent": bool(req.mark_sent),
+        "text": report.text,
+    }
