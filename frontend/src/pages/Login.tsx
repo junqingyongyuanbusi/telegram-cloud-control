@@ -15,6 +15,7 @@ import { useTranslation } from 'react-i18next';
 import { useAuth } from '../auth/AuthContext';
 import { ApiError } from '../api/client';
 import { readRememberedUsername, writeRememberedUsername } from '../features/auth/rememberUsername';
+import { useAppVersion } from '../hooks/useAppVersion';
 import LanguageToggle from '../components/shell/LanguageToggle';
 import ThemeToggle from '../components/shell/ThemeToggle';
 
@@ -46,6 +47,7 @@ export default function Login() {
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [capsLock, setCapsLock] = useState(false);
+  const runningVersion = useAppVersion();
 
   const from = (location.state as { from?: string } | null)?.from ?? '/';
   const envMode = import.meta.env.MODE;
@@ -181,7 +183,7 @@ export default function Login() {
           </Button>
         </Form>
 
-        <div className="login-foot">{typeof __APP_VERSION__ === 'string' ? `v${__APP_VERSION__}` : ''}</div>
+        <div className="login-foot">{runningVersion ? `v${runningVersion}` : ''}</div>
       </main>
     </div>
   );

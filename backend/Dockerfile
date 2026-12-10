@@ -1,6 +1,7 @@
 # wikifxtg云控 —— API / Worker 共用镜像
 #
-# 构建上下文：backend/（见 docker-compose.yml 的 build.context）
+# 构建上下文：仓库根目录（见 docker-compose.yml 的 build.context），
+# 以便一并打入根目录 VERSION 真源；配合 backend/Dockerfile.dockerignore 隔离密钥与无关目录。
 # api 与 worker 用同一镜像，靠 compose 的 command 区分：
 #   api    -> uvicorn app.api.main:app
 #   worker -> python -m app.worker.main
@@ -25,8 +26,8 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends curl build-essential \
  && rm -rf /var/lib/apt/lists/*
 
-# 先拷依赖清单再装包：业务代码改动不会让 pip 层缓存失效
-COPY requirements.txt ./
+# 先拷依赖清单再装包：业务代码或 VERSION 改动不会让 pip 层缓存失效
+COPY backend/requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt \
  && apt-get purge -y --auto-remove build-essential \
  && rm -rf /var/lib/apt/lists/* /root/.cache
@@ -36,10 +37,12 @@ RUN groupadd --gid 10001 appuser \
  && useradd --uid 10001 --gid 10001 --create-home --shell /bin/bash appuser
 
 # 业务代码（api/worker 入口都在 app 包内）
-COPY app ./app
-COPY alembic ./alembic
-COPY alembic.ini ./
-COPY entrypoint.sh ./
+COPY backend/app ./app
+COPY backend/alembic ./alembic
+COPY backend/alembic.ini ./
+COPY backend/entrypoint.sh ./
+# VERSION 放最后一层：日常提交只更新版本号时不破坏依赖缓存，/app/VERSION 与 app/__init__.py 匹配
+COPY VERSION ./VERSION
 RUN chmod +x /app/entrypoint.sh \
  && chown -R appuser:appuser /app
 

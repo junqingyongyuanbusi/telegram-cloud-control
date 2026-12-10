@@ -141,5 +141,14 @@ console-check:
 config-check:
 	$(PY) scripts/check_stack_config.py
 
+## 启用仓库内 Git hooks（每次提交自动递增 VERSION，只写 --local 配置）
+setup-hooks:
+	git config --local core.hooksPath .githooks
+	@echo "已启用 .githooks（core.hooksPath=.githooks），当前 VERSION=$$(cat VERSION)"
+
+## 手动递增一次版本号（0.7.0 -> 0.7.01 -> ... -> 0.7.99 -> 0.8.0）
+bump:
+	$(PY) scripts/bump_version.py --next
+
 .PHONY: help up down logs ps migrate revision admin monitoring backup restore dev-api dev-worker dev-web psql check \
-	stack-up stack-down stack-status smoke e2e console-check config-check
+	stack-up stack-down stack-status smoke e2e console-check config-check setup-hooks bump

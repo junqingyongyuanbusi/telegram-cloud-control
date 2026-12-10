@@ -58,9 +58,21 @@ def main() -> int:
         missing = [d for d in deps if d not in names]
         check(f"{name}.depends_on 指向存在的服务", not missing, str(missing))
 
-        context = (spec.get("build") or {}).get("context")
+        build = spec.get("build") or {}
+        context = build.get("context")
         if context:
             check(f"{name} 构建上下文存在", (ROOT / context).is_dir(), context)
+            dockerfile_rel = build.get("dockerfile")
+            if dockerfile_rel:
+                df_path = ROOT / context / dockerfile_rel
+                check(f"{name} Dockerfile 存在", df_path.is_file(), dockerfile_rel)
+                if df_path.is_file():
+                    df_text = df_path.read_text(encoding="utf-8")
+                    check(
+                        f"{name} Dockerfile 打包 VERSION 真源",
+                        "COPY VERSION" in df_text,
+                        dockerfile_rel,
+                    )
         for volume in spec.get("volumes", []) or []:
             source = str(volume).split(":")[0]
             if source.startswith("./"):

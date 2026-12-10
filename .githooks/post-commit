@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# 配合 .githooks/pre-commit 处理按路径提交（git commit -- <path>）：
+# pre-commit 阶段真实 .git/index 处于加锁状态，无法同步新写入的 VERSION，
+# commit 落盘后这里把同批被自动更新的文件刷新进真实索引，保持 git status 干净。
+
+set -euo pipefail
+
+GIT_DIR="$(git rev-parse --git-dir)"
+MARKER="$GIT_DIR/.tgcc-version-sync"
+
+if [ ! -f "$MARKER" ]; then
+  exit 0
+fi
+
+while IFS= read -r relpath; do
+  [ -z "$relpath" ] && continue
+  git add -- "$relpath" 2>/dev/null || true
+done < "$MARKER"
+
+rm -f "$MARKER"

@@ -6,13 +6,13 @@
 
 from pathlib import Path
 
-_FALLBACK = "0.3.0"
+_FALLBACK = "0.0.0"
 
 
 def _read_version() -> str:
     for candidate in (
         Path(__file__).resolve().parents[2] / "VERSION",  # 仓库根
-        Path(__file__).resolve().parents[1] / "VERSION",  # backend/VERSION（打包场景）
+        Path(__file__).resolve().parents[1] / "VERSION",  # /app/VERSION（Docker 镜像内）
     ):
         try:
             value = candidate.read_text(encoding="utf-8").strip()

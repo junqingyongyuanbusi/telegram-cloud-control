@@ -63,8 +63,10 @@ backend/.venv/bin/python scripts/e2e_check.py                  # 41 项 既有�
 
 - 提交信息写清「做了什么 + 为什么」，一次提交只做一件事；**只提交你自己改的路径**
   （`git commit -- <路径>`），不要把别人工作区的改动卷进来。
-- 发版三件事：改 [`../VERSION`](../VERSION) → 在 [`../CHANGELOG.md`](../CHANGELOG.md) 加一条
-  （功能 / 修复 / 验证）→ 打 tag。
+- **版本号与提交钩子**：
+  - 首次克隆后执行 `make setup-hooks` 启用 `.githooks`（只写本仓库 `--local` 配置）。
+  - 根目录 [`../VERSION`](../VERSION) 为全站唯一真源：普通提交自动递增（`0.7.0 → 0.7.01 → … → 0.7.99 → 0.8.0`），无需手动改 `VERSION`；需要跳过时可传 `SKIP_VERSION_BUMP=1`；手动切大/次版本时直接 `python3 scripts/bump_version.py --set X.Y.0` 并暂存即可。
+  - 里程碑发版三件事：切到 `X.Y.0`（同步 `frontend/package*.json`）→ 在 [`../CHANGELOG.md`](../CHANGELOG.md) 汇总该阶段变更 → 打 `vX.Y.0` tag。
 - PR 描述请包含：变更点、影响范围（哪个页面/接口/进程）、验收结果、是否需要迁移或新环境变量。
 - 如果改动会改变用户可见行为，**同一次 PR 里更新对应文档**（`docs/` 下的哪一篇，自己判断）。
 

@@ -1,0 +1,120 @@
+#!/usr/bin/env bash
+# 提交前自动递增仓库根目录 VERSION（0.7.0 -> 0.7.01 -> ... -> 0.7.99 -> 0.8.0）。
+#
+# 跳过条件：
+#   1) 环境变量 SKIP_VERSION_BUMP=1
+#   2) 正在 merge / rebase / cherry-pick / revert
+#   3) git commit --amend
+#   4) 尚无 HEAD（首次提交）或没有已暂存改动
+#   5) 本次提交已经手动修改并暂存了 VERSION（尊重手动指定的版本号）
+#   6) 工作区 VERSION 存在与 HEAD 不同的手动未暂存修改（不覆盖未暂存手改）
+
+set -euo pipefail
+
+if [ "${SKIP_VERSION_BUMP:-0}" = "1" ]; then
+  exit 0
+fi
+
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+GIT_DIR="$(git rev-parse --git-dir)"
+MARKER="$GIT_DIR/.tgcc-version-sync"
+rm -f "$MARKER"
+
+# 1) 首次提交或无暂存改动时跳过
+if ! git rev-parse --verify HEAD >/dev/null 2>&1; then
+  exit 0
+fi
+if git diff --cached --quiet; then
+  exit 0
+fi
+
+# 2) merge / rebase / cherry-pick / revert 进行中跳过
+for sentinel in MERGE_HEAD REBASE_HEAD CHERRY_PICK_HEAD REVERT_HEAD rebase-merge rebase-apply; do
+  if [ -e "$GIT_DIR/$sentinel" ]; then
+    exit 0
+  fi
+done
+
+# 3) 检测 git commit --amend（向上检查最多 3 层父进程，兼容包装脚本）
+pid="$PPID"
+for _ in 1 2 3; do
+  [ -z "$pid" ] || [ "$pid" = "1" ] && break
+  cmd="$(ps -o args= -p "$pid" 2>/dev/null || true)"
+  case "$cmd" in
+    *--amend*)
+      exit 0
+      ;;
+  esac
+  pid="$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ' || true)"
+done
+
+# 4) VERSION 已经出现在本次暂存改动里：说明是人工/脚本显式改版，直接放行
+if git diff --cached --name-only | grep -qx "VERSION"; then
+  exit 0
+fi
+
+# 选择 Python 解释器（bump_version.py 仅用标准库）
+if [ -x "$REPO_ROOT/backend/.venv/bin/python" ]; then
+  PY="$REPO_ROOT/backend/.venv/bin/python"
+elif command -v python3 >/dev/null 2>&1; then
+  PY="$(command -v python3)"
+else
+  echo "[pre-commit] 未找到 python3，跳过自动递增 VERSION" >&2
+  exit 0
+fi
+
+HEAD_VERSION="$(git show HEAD:VERSION 2>/dev/null | tr -d '[:space:]' || true)"
+if [ -z "$HEAD_VERSION" ]; then
+  exit 0
+fi
+
+NEXT_VERSION="$("$PY" "$REPO_ROOT/scripts/bump_version.py" --root "$REPO_ROOT" --from-version "$HEAD_VERSION" --print-next)"
+WORK_VERSION="$(tr -d '[:space:]' < "$REPO_ROOT/VERSION" 2>/dev/null || true)"
+
+# 5) 工作区 VERSION 已被手动改过且不是上一轮未提交成功的幂等值：保护工作区不覆盖
+if [ -n "$WORK_VERSION" ] && [ "$WORK_VERSION" != "$HEAD_VERSION" ] && [ "$WORK_VERSION" != "$NEXT_VERSION" ]; then
+  echo "[pre-commit] VERSION 存在未暂存手动修改（工作区=$WORK_VERSION，HEAD=$HEAD_VERSION），跳过自动递增" >&2
+  exit 0
+fi
+
+# 若本次会触发 *.99 -> *.0 进位并同步前端 package 文件，仅在它们工作区干净时才顺手同步
+SYNC_FLAG=""
+case "$NEXT_VERSION" in
+  *.0)
+    if ! git diff --quiet -- frontend/package.json frontend/package-lock.json 2>/dev/null \
+       || ! git diff --cached --quiet -- frontend/package.json frontend/package-lock.json 2>/dev/null; then
+      SYNC_FLAG="--no-sync-frontend"
+      echo "[pre-commit] 版本进位到 $NEXT_VERSION，但 frontend/package*.json 有未提交改动，本次仅更新 VERSION" >&2
+    fi
+    ;;
+esac
+
+CHANGED_FILES="$("$PY" "$REPO_ROOT/scripts/bump_version.py" \
+  --root "$REPO_ROOT" \
+  --from-version "$HEAD_VERSION" \
+  --next \
+  $SYNC_FLAG \
+  --list-changed)"
+
+if [ -z "$CHANGED_FILES" ]; then
+  exit 0
+fi
+
+# 将改动纳入本次提交；若本次是按路径提交（git commit -- <path>），
+# GIT_INDEX_FILE 指向临时索引，记录路径供 post-commit 同步真实 .git/index。
+IS_PARTIAL=0
+if [ -n "${GIT_INDEX_FILE:-}" ] && [ "$(basename "$GIT_INDEX_FILE")" != "index" ]; then
+  IS_PARTIAL=1
+fi
+
+while IFS= read -r relpath; do
+  [ -z "$relpath" ] && continue
+  git add -- "$relpath"
+  if [ "$IS_PARTIAL" = "1" ]; then
+    printf '%s\n' "$relpath" >> "$MARKER"
+  fi
+done <<EOF
+$CHANGED_FILES
+EOF
+
+echo "[pre-commit] VERSION 自动更新：$HEAD_VERSION -> $NEXT_VERSION" >&2

@@ -1,0 +1,17 @@
+# 仅将构建前端镜像所需的最小文件集送入 BuildKit 上下文（context: 仓库根目录）
+*
+!VERSION
+!frontend
+frontend/*
+!frontend/package.json
+!frontend/package-lock.json
+!frontend/index.html
+!frontend/vite.config.ts
+!frontend/tsconfig.json
+!frontend/tsconfig.node.json
+!frontend/nginx.conf
+!frontend/public
+!frontend/public/**
+!frontend/src
+!frontend/src/**
+**/*.tsbuildinfo

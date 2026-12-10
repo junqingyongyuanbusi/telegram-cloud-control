@@ -1,0 +1,36 @@
+# 仓库根默认构建上下文排除规则（各 Dockerfile 另有专属 *.Dockerfile.dockerignore 进一步收敛）
+.git/
+.githooks/
+.venv/
+backend/.venv/
+frontend/node_modules/
+frontend/dist/
+frontend/screenshots/
+**/__pycache__/
+**/*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.audit/
+.claude-flow/
+.impeccable/
+.spec-workflow/
+.swarm/
+.idea/
+.vscode/
+.DS_Store
+
+# 密钥与本地运行产物：绝不进镜像
+.env
+.env.*
+backend/.env
+backend/.env.*
+!.env.example
+*.pem
+*.key
+*.sqlite3
+run/
+backups/
+backend/materials/
+*.log
+*.pid

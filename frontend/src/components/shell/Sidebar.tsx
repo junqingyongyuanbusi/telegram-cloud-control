@@ -18,13 +18,13 @@
  * - 侧栏整体折叠时只留一级图标：含子项的项直接进它的第一个子页面（Tooltip 说明）。
  */
 import { useEffect, useMemo, useState } from 'react';
-import { healthApi } from '../../api/endpoints';
 import type { CSSProperties } from 'react';
 import { Link } from 'react-router-dom';
 import { Tooltip } from 'antd';
 import { DownOutlined, MenuFoldOutlined, MenuUnfoldOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
 import { parentsOf, visibleNavGroups, type NavGroup, type NavItem } from './nav';
+import { useAppVersion } from '../../hooks/useAppVersion';
 import { useLocalStorage } from '../../hooks/useLocalStorage';
 import type { ShellCounts } from './useShellData';
 
@@ -97,25 +97,7 @@ export function Sidebar({
     closedGroups: [],
     closedItems: [],
   });
-  // 版本号：优先用后端 /health 返回的（与仓库根 VERSION 同源）。
-  // 构建期注入的 __APP_VERSION__ 只在 dev server 启动那一刻求值，长跑会停在旧版本，故只作兜底。
-  const [runningVersion, setRunningVersion] = useState<string>(
-    typeof __APP_VERSION__ === 'string' ? __APP_VERSION__ : '',
-  );
-  useEffect(() => {
-    let alive = true;
-    void healthApi
-      .live()
-      .then((res) => {
-        if (alive && res?.version) setRunningVersion(res.version);
-      })
-      .catch(() => {
-        /* 后端拿不到就继续显示构建期版本 */
-      });
-    return () => {
-      alive = false;
-    };
-  }, []);
+  const runningVersion = useAppVersion();
 
   const groups = useMemo(() => visibleNavGroups(isAdmin), [isAdmin]);
   const autoParents = useMemo(() => parentsOf(activePath), [activePath]);
@@ -299,7 +281,7 @@ export function Sidebar({
           >
             {collapsed ? <MenuUnfoldOutlined /> : <MenuFoldOutlined />}
           </button>
-          {!collapsed ? (
+          {!collapsed && runningVersion ? (
             <span className="tg-muted app-sider-version">{`v${runningVersion}`}</span>
           ) : null}
         </div>

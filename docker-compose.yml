@@ -103,8 +103,8 @@ services:
 
   api:
     build:
-      context: ./backend
-      dockerfile: Dockerfile
+      context: .
+      dockerfile: backend/Dockerfile
     image: tgcc-backend:${TAG:-local}
     restart: unless-stopped
     env_file:
@@ -147,8 +147,8 @@ services:
 
   worker:
     build:
-      context: ./backend
-      dockerfile: Dockerfile
+      context: .
+      dockerfile: backend/Dockerfile
     image: tgcc-backend:${TAG:-local}
     restart: unless-stopped
     env_file:
@@ -184,8 +184,8 @@ services:
   frontend:
     # 由前端同学提供 frontend/Dockerfile（nginx 静态托管，内部把 /api 与 /api/ws 反代到 api:8000）
     build:
-      context: ./frontend
-      dockerfile: Dockerfile
+      context: .
+      dockerfile: frontend/Dockerfile
     image: tgcc-frontend:${TAG:-local}
     restart: unless-stopped
     env_file:

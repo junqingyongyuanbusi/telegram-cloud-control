@@ -4,13 +4,21 @@ import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 
 // 开发环境把 /api 反代到本机后端（含 WebSocket 升级），生产用 nginx.conf 做同样的事。
-// 版本号真源在仓库根的 VERSION（与后端 /health 返回的同一个值）
+// 版本号真源在仓库根的 VERSION（与后端 /health 返回的同一个值）；
+// 本地开发读 ../VERSION，Docker 构建上下文内读 /app/VERSION。
 const appVersion = (() => {
-  try {
-    return readFileSync(resolve(__dirname, '..', 'VERSION'), 'utf8').trim() || '0.0.0';
-  } catch {
-    return '0.0.0';
+  for (const candidate of [
+    resolve(__dirname, '..', 'VERSION'),
+    resolve(__dirname, 'VERSION'),
+  ]) {
+    try {
+      const value = readFileSync(candidate, 'utf8').trim();
+      if (value) return value;
+    } catch {
+      continue;
+    }
   }
+  return '0.0.0';
 })();
 
 export default defineConfig({

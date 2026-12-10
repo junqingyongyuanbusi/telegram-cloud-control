@@ -1,0 +1,14 @@
+# 仅将构建后端镜像所需的最小文件集送入 BuildKit 上下文（context: 仓库根目录）
+*
+!VERSION
+!backend
+backend/*
+!backend/requirements.txt
+!backend/alembic.ini
+!backend/entrypoint.sh
+!backend/app
+!backend/app/**
+!backend/alembic
+!backend/alembic/**
+**/__pycache__
+**/*.py[cod]

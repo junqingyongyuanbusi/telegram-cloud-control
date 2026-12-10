@@ -8,6 +8,7 @@
 - 本项目的提交和推送只允许使用这个远程，不新增或切换其他 remote。
 - 凭据配置只写本仓库的 `--local` 配置，不修改全局 GitHub 登录状态或其他项目。
 - 提交只包含明确指定的文件，工作区中的其他改动保持原样。
+- **版本号自动递增**：根目录 `VERSION` 是全站唯一真源，通过 `.githooks/{pre-commit,post-commit}`（`make setup-hooks`，只写 `--local` 的 `core.hooksPath`）在每次普通提交时自动推进（`0.7.0 → 0.7.01 → … → 0.7.99 → 0.8.0`），`frontend/package*.json` 仅在 `*.0` 里程碑同步。不要使用 `--no-verify` 绕过钩子；若本次提交已手动修改并暂存 `VERSION`、`--amend`、merge/rebase 或设置 `SKIP_VERSION_BUMP=1`，钩子会自动跳过。
 
 ## 本地运行（不用 Docker）
 
