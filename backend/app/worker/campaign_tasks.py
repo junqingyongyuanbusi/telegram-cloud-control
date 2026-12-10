@@ -864,7 +864,14 @@ class CampaignTasksMixin:
                 raise
             await self._apply_status(session, account, exc)
             raise self._failure(exc, "群发失败") from exc
-        return {"tg_chat_id": getattr(entity, "id", None)}
+        target_country = await self._group_country(session, account, entity)
+        target_language = await self._group_language(session, account, entity)
+        summary: dict = {"tg_chat_id": getattr(entity, "id", None)}
+        if target_country:
+            summary["country"] = target_country
+        if target_language:
+            summary["language"] = target_language
+        return summary
 
     # ---------------- 素材群发 ----------------
 
@@ -1033,6 +1040,7 @@ class CampaignTasksMixin:
             joined_now = False
             entity: Any = None
             target_language = ""
+            target_country = ""
             try:
                 entity, joined_now = await self._material_target_entity(
                     session,
@@ -1048,6 +1056,7 @@ class CampaignTasksMixin:
                 target_language = await self._group_language(session, account, entity)
                 if not target_language:
                     target_language = await self._ensure_group_language(session, account, client, entity)
+                target_country = await self._group_country(session, account, entity)
                 picked = material
                 if material_name:
                     try:
@@ -1116,7 +1125,11 @@ class CampaignTasksMixin:
                         await self._halt_if_blocked(session, task, account)
                     failed += 1
                     error = exc.error if isinstance(exc, TaskFailure) else describe_exception(exc)
-                    result = {"target": raw, "sent": False, "error": error}
+                    result: dict = {"target": raw, "sent": False, "error": error}
+                    if target_country:
+                        result["country"] = target_country
+                    if target_language:
+                        result["language"] = target_language
                     failures.append(result)
                     results.append(result)
                     await self._remember_target_status(session, account, raw, entity, exc)
@@ -1133,7 +1146,12 @@ class CampaignTasksMixin:
                     if link
                     else False
                 )
-                results.append({"target": raw, "sent": True, "link": link, "feishu": pushed})
+                row_out: dict = {"target": raw, "sent": True, "link": link, "feishu": pushed}
+                if target_country:
+                    row_out["country"] = target_country
+                if target_language:
+                    row_out["language"] = target_language
+                results.append(row_out)
             await self._report_progress(
                 session, task, stage="sending", detail=f"已发 {sent}/{len(raw_targets)}",
                 sent=sent, failed=failed, total=len(raw_targets), flood_until="",
@@ -1932,6 +1950,16 @@ class CampaignTasksMixin:
                     processed_in_run += 1
                     continue
 
+            if chat is not None:
+                if getattr(chat, "id", None) is not None:
+                    item["tg_chat_id"] = getattr(chat, "id", None)
+                chat_country = await self._group_country(session, account, chat)
+                chat_language = await self._group_language(session, account, chat)
+                if chat_country:
+                    item["country"] = chat_country
+                if chat_language:
+                    item["language"] = chat_language
+
             # 自动过入群验证：没通过就不发，避免发出去也是白费。
             # 「已在群里」也要验证：上一次执行可能刚加完群、还没走完验证就吃了限流，
             # 恢复时 Telegram 只会回 UserAlreadyParticipant，不能据此认定验证做过。
@@ -2033,6 +2061,7 @@ class CampaignTasksMixin:
             "joined": joined,
             "already": already,
             "sent": sent,
+            "failed": len(failed),
             "pending_approval": pending,
             "skipped": skipped,
             "total": len(targets),
