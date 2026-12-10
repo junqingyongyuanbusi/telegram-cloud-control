@@ -1,0 +1,104 @@
+#!/usr/bin/env bash
+# 统一提交标题格式：v{VERSION}：{中文摘要}（全角冒号）。
+#
+# 配合 .githooks/pre-commit 使用：
+# - 若第一行未以 vX.Y.Z：/ vX.Y.Z: 开头，则自动读取本次提交暂存的 VERSION 在行首补齐 "v{VERSION}："；
+# - 若已手写半角冒号 "vX.Y.Z: ..."，统一规整为全角 "vX.Y.Z：..."；
+# - 跳过条件：SKIP_VERSION_BUMP=1、SKIP_COMMIT_PREFIX=1、merge/rebase/cherry-pick/revert、
+#   git commit --amend，或 Merge / Revert / fixup! / squash! / amend! 自动消息。
+
+set -euo pipefail
+
+if [ "${SKIP_VERSION_BUMP:-0}" = "1" ] || [ "${SKIP_COMMIT_PREFIX:-0}" = "1" ]; then
+  exit 0
+fi
+
+MSG_FILE="${1:-}"
+if [ -z "$MSG_FILE" ] || [ ! -f "$MSG_FILE" ]; then
+  exit 0
+fi
+
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+GIT_DIR="$(git rev-parse --git-dir)"
+
+# 1) merge / rebase / cherry-pick / revert 进行中跳过
+for sentinel in MERGE_HEAD REBASE_HEAD CHERRY_PICK_HEAD REVERT_HEAD rebase-merge rebase-apply; do
+  if [ -e "$GIT_DIR/$sentinel" ]; then
+    exit 0
+  fi
+done
+
+# 2) git commit --amend 跳过
+pid="$PPID"
+for _ in 1 2 3; do
+  [ -z "$pid" ] || [ "$pid" = "1" ] && break
+  cmd="$(ps -o args= -p "$pid" 2>/dev/null || true)"
+  case "$cmd" in
+    *--amend*)
+      exit 0
+      ;;
+  esac
+  pid="$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ' || true)"
+done
+
+# 优先读取本次提交索引中的 VERSION（兼容普通提交与按路径提交），读不到再回退工作区 VERSION
+VERSION="$(git show :VERSION 2>/dev/null | tr -d '[:space:]' || true)"
+if [ -z "$VERSION" ] && [ -f "$REPO_ROOT/VERSION" ]; then
+  VERSION="$(tr -d '[:space:]' < "$REPO_ROOT/VERSION")"
+fi
+if [ -z "$VERSION" ]; then
+  exit 0
+fi
+
+if [ -x "$REPO_ROOT/backend/.venv/bin/python" ]; then
+  PY="$REPO_ROOT/backend/.venv/bin/python"
+elif command -v python3 >/dev/null 2>&1; then
+  PY="$(command -v python3)"
+else
+  exit 0
+fi
+
+"$PY" - "$MSG_FILE" "$VERSION" <<'PY'
+import re
+import sys
+from pathlib import Path
+
+msg_path = Path(sys.argv[1])
+version = sys.argv[2].strip()
+text = msg_path.read_text(encoding="utf-8")
+lines = text.splitlines(keepends=True)
+
+# 找到第一条非空、非注释行作为提交标题
+first_idx = None
+for i, line in enumerate(lines):
+    stripped = line.strip()
+    if not stripped or stripped.startswith("#"):
+        continue
+    first_idx = i
+    break
+
+if first_idx is None:
+    sys.exit(0)
+
+raw_line = lines[first_idx]
+ending = "\n" if raw_line.endswith("\n") else ""
+subject = raw_line.rstrip("\r\n")
+
+# 跳过 Git 自动生成的特殊提交消息
+if re.match(r"^(Merge |Revert |fixup! |squash! |amend! )", subject):
+    sys.exit(0)
+
+# 若已带 vX.Y.Z：/ vX.Y.Z: 前缀，仅将半角冒号规整为全角冒号并去掉紧跟空格
+existing = re.match(r"^[vV](\d+\.\d+\.\d+)\s*([：:])\s*(.*)$", subject)
+if existing:
+    ver, colon, rest = existing.group(1), existing.group(2), existing.group(3)
+    normalized = f"v{ver}：{rest}"
+    if normalized != subject:
+        lines[first_idx] = normalized + ending
+        msg_path.write_text("".join(lines), encoding="utf-8")
+    sys.exit(0)
+
+# 未带版本前缀：自动在行首补齐 v{VERSION}：
+lines[first_idx] = f"v{version}：{subject}{ending}"
+msg_path.write_text("".join(lines), encoding="utf-8")
+PY

@@ -63,6 +63,7 @@ backend/.venv/bin/python scripts/e2e_check.py                  # 41 项 既有�
 
 - 提交信息写清「做了什么 + 为什么」，一次提交只做一件事；**只提交你自己改的路径**
   （`git commit -- <路径>`），不要把别人工作区的改动卷进来。
+- **提交信息格式**：统一采用 **`v{VERSION}：{中文简述}`**（全角冒号 `：`），例如 `v0.7.01：登录页赞助区改横排，消除右侧大空白`；改动较大时正文按「问题 / 调整 / 实测」分段并在结尾注明 `版本：VERSION → {VERSION}`。直接写中文简述时，`.githooks/commit-msg` 也会自动按本次 `VERSION` 补齐 `v{VERSION}：` 前缀。
 - **版本号与提交钩子**：
   - 首次克隆后执行 `make setup-hooks` 启用 `.githooks`（只写本仓库 `--local` 配置）。
   - 根目录 [`../VERSION`](../VERSION) 为全站唯一真源：普通提交自动递增（`0.7.0 → 0.7.01 → … → 0.7.99 → 0.8.0`），无需手动改 `VERSION`；需要跳过时可传 `SKIP_VERSION_BUMP=1`；手动切大/次版本时直接 `python3 scripts/bump_version.py --set X.Y.0` 并暂存即可。

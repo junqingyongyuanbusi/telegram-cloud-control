@@ -84,7 +84,7 @@ class TestGitHooksIntegration(unittest.TestCase):
         (self.tmp / "scripts").mkdir()
         shutil.copy2(ROOT / "scripts" / "bump_version.py", self.tmp / "scripts" / "bump_version.py")
         (self.tmp / ".githooks").mkdir()
-        for name in ("pre-commit", "post-commit"):
+        for name in ("pre-commit", "commit-msg", "post-commit"):
             dst = self.tmp / ".githooks" / name
             shutil.copy2(ROOT / ".githooks" / name, dst)
             dst.chmod(0o755)
@@ -125,50 +125,95 @@ class TestGitHooksIntegration(unittest.TestCase):
     def test_normal_commit_bumps_0_7_0_to_0_7_01(self) -> None:
         (self.tmp / "a.txt").write_text("a1\n", encoding="utf-8")
         self._git("add", "a.txt")
-        self._git("commit", "-q", "-m", "feat: update a")
+        self._git("commit", "-q", "-m", "登录页赞助区改横排", "-m", "实测：构建通过")
 
         self.assertEqual((self.tmp / "VERSION").read_text(encoding="utf-8").strip(), "0.7.01")
         self.assertEqual(self._git("show", "HEAD:VERSION").stdout.strip(), "0.7.01")
+        self.assertEqual(
+            self._git("log", "-1", "--pretty=format:%s").stdout.strip(),
+            "v0.7.01：登录页赞助区改横排",
+        )
+        self.assertIn("实测：构建通过", self._git("log", "-1", "--pretty=format:%b").stdout)
         self.assertEqual(self._git("status", "--short").stdout.strip(), "")
 
     def test_pathspec_commit_leaves_other_files_untouched_and_index_clean(self) -> None:
         (self.tmp / "a.txt").write_text("a1\n", encoding="utf-8")
         (self.tmp / "b.txt").write_text("b1\n", encoding="utf-8")
-        self._git("commit", "-q", "-m", "feat: only a", "--", "a.txt")
+        self._git("commit", "-q", "-m", "只改 a 文件", "--", "a.txt")
 
         self.assertEqual(self._git("show", "HEAD:VERSION").stdout.strip(), "0.7.01")
+        self.assertEqual(
+            self._git("log", "-1", "--pretty=format:%s").stdout.strip(),
+            "v0.7.01：只改 a 文件",
+        )
         files_in_commit = set(self._git("show", "--pretty=format:", "--name-only", "HEAD").stdout.split())
         self.assertEqual(files_in_commit, {"VERSION", "a.txt"})
         # 只有 b.txt 保持未暂存修改，绝不能残留 MM VERSION
         self.assertEqual(self._git("status", "--short").stdout.strip(), "M b.txt")
 
+    def test_commit_msg_avoids_double_prefix_and_normalizes_colon(self) -> None:
+        # 已手写全角前缀不重复添加
+        (self.tmp / "a.txt").write_text("a1\n", encoding="utf-8")
+        self._git("add", "a.txt")
+        self._git("commit", "-q", "-m", "v0.7.01：已带标准前缀")
+        self.assertEqual(
+            self._git("log", "-1", "--pretty=format:%s").stdout.strip(),
+            "v0.7.01：已带标准前缀",
+        )
+
+        # 半角冒号自动规整为全角冒号
+        (self.tmp / "a.txt").write_text("a2\n", encoding="utf-8")
+        self._git("add", "a.txt")
+        self._git("commit", "-q", "-m", "v0.7.02: 半角冒号规整")
+        self.assertEqual(
+            self._git("log", "-1", "--pretty=format:%s").stdout.strip(),
+            "v0.7.02：半角冒号规整",
+        )
+
     def test_amend_and_skip_env_and_manual_version(self) -> None:
         (self.tmp / "a.txt").write_text("a1\n", encoding="utf-8")
         self._git("add", "a.txt")
-        self._git("commit", "-q", "-m", "feat: first")
+        self._git("commit", "-q", "-m", "首次改动")
         self.assertEqual(self._git("show", "HEAD:VERSION").stdout.strip(), "0.7.01")
+        self.assertEqual(
+            self._git("log", "-1", "--pretty=format:%s").stdout.strip(),
+            "v0.7.01：首次改动",
+        )
 
-        # --amend 不重复递增
-        self._git("commit", "--amend", "-q", "-m", "feat: first amended")
+        # --amend 不重复递增，也不重复加前缀
+        self._git("commit", "--amend", "-q", "-m", "v0.7.01：首次改动（修正说明）")
         self.assertEqual(self._git("show", "HEAD:VERSION").stdout.strip(), "0.7.01")
+        self.assertEqual(
+            self._git("log", "-1", "--pretty=format:%s").stdout.strip(),
+            "v0.7.01：首次改动（修正说明）",
+        )
 
-        # SKIP_VERSION_BUMP=1 跳过递增
+        # SKIP_VERSION_BUMP=1 跳过递增与前缀
         (self.tmp / "a.txt").write_text("a2\n", encoding="utf-8")
         self._git("add", "a.txt")
-        self._git("commit", "-q", "-m", "docs: skip bump", env={"SKIP_VERSION_BUMP": "1"})
+        self._git("commit", "-q", "-m", "纯文档调整", env={"SKIP_VERSION_BUMP": "1"})
         self.assertEqual(self._git("show", "HEAD:VERSION").stdout.strip(), "0.7.01")
+        self.assertEqual(self._git("log", "-1", "--pretty=format:%s").stdout.strip(), "纯文档调整")
 
-        # 手动修改并暂存 VERSION 时尊重手改值（不重复 +1）
+        # 手动修改并暂存 VERSION 时尊重手改值（且标题按手改版本号补齐前缀）
         (self.tmp / "VERSION").write_text("0.7.99\n", encoding="utf-8")
         self._git("add", "VERSION")
-        self._git("commit", "-q", "-m", "chore: set 0.7.99")
+        self._git("commit", "-q", "-m", "准备进位测试")
         self.assertEqual(self._git("show", "HEAD:VERSION").stdout.strip(), "0.7.99")
+        self.assertEqual(
+            self._git("log", "-1", "--pretty=format:%s").stdout.strip(),
+            "v0.7.99：准备进位测试",
+        )
 
-        # 下一次普通提交从 0.7.99 自动进位到 0.8.0 并同步 package*.json
+        # 下一次普通提交从 0.7.99 自动进位到 0.8.0 并同步 package*.json，标题自动为 v0.8.0：...
         (self.tmp / "a.txt").write_text("a3\n", encoding="utf-8")
         self._git("add", "a.txt")
-        self._git("commit", "-q", "-m", "feat: rollover to 0.8.0")
+        self._git("commit", "-q", "-m", "自动进位里程碑")
         self.assertEqual(self._git("show", "HEAD:VERSION").stdout.strip(), "0.8.0")
+        self.assertEqual(
+            self._git("log", "-1", "--pretty=format:%s").stdout.strip(),
+            "v0.8.0：自动进位里程碑",
+        )
         self.assertEqual(
             json.loads((self.tmp / "frontend" / "package.json").read_text(encoding="utf-8"))["version"],
             "0.8.0",
