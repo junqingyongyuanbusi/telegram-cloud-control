@@ -32,22 +32,34 @@ services:
       # 数据目录放子目录，避免 PGDATA 与挂载点根目录混在一起
       PGDATA: /var/lib/postgresql/data/pgdata
       TZ: ${TZ:-Asia/Shanghai}
-    # 自定义 entrypoint 只做一件事：把 WAL 归档目录建好并交给 postgres 用户，然后交回官方
-    # docker-entrypoint.sh（它检测到 root 会自己 gosu 到 postgres 并 chown PGDATA）。
-    # 少了这一步，命名卷挂到镜像里不存在的路径时属主是 root，archive_command 会一直失败。
+    # 自定义 entrypoint：按 POSTGRES_ARCHIVE_MODE（默认 off）决定是否开启 WAL 归档。
+    # 仅在配置了 pg_basebackup（PITR）时才建议设为 on，否则持续归档的 WAL 会把磁盘写满；
+    # 设为 on/always 时先建好归档目录并交给 postgres 用户，再交回官方 docker-entrypoint.sh。
     entrypoint:
       - /bin/sh
       - -c
       - |
         set -e
-        mkdir -p /var/lib/postgresql/wal-archive
-        chown -R postgres:postgres /var/lib/postgresql/wal-archive
-        chmod 700 /var/lib/postgresql/wal-archive
+        if [ "${POSTGRES_ARCHIVE_MODE:-off}" = "on" ] || [ "${POSTGRES_ARCHIVE_MODE:-off}" = "always" ]; then
+          mkdir -p /var/lib/postgresql/wal-archive
+          chown -R postgres:postgres /var/lib/postgresql/wal-archive
+          chmod 700 /var/lib/postgresql/wal-archive
+          exec docker-entrypoint.sh postgres \
+            -c wal_level=replica \
+            -c archive_mode=${POSTGRES_ARCHIVE_MODE:-off} \
+            -c "archive_command=test ! -f /var/lib/postgresql/wal-archive/%f && cp %p /var/lib/postgresql/wal-archive/%f" \
+            -c archive_timeout=${POSTGRES_ARCHIVE_TIMEOUT:-300} \
+            -c wal_keep_size=${POSTGRES_WAL_KEEP_SIZE:-512MB} \
+            -c max_connections=${POSTGRES_MAX_CONNECTIONS:-200} \
+            -c shared_buffers=${POSTGRES_SHARED_BUFFERS:-512MB} \
+            -c work_mem=${POSTGRES_WORK_MEM:-8MB} \
+            -c maintenance_work_mem=${POSTGRES_MAINTENANCE_WORK_MEM:-128MB} \
+            -c log_min_duration_statement=${POSTGRES_LOG_MIN_DURATION_MS:-1000} \
+            -c timezone=UTC
+        fi
         exec docker-entrypoint.sh postgres \
           -c wal_level=replica \
-          -c archive_mode=on \
-          -c "archive_command=test ! -f /var/lib/postgresql/wal-archive/%f && cp %p /var/lib/postgresql/wal-archive/%f" \
-          -c archive_timeout=300 \
+          -c archive_mode=off \
           -c wal_keep_size=${POSTGRES_WAL_KEEP_SIZE:-512MB} \
           -c max_connections=${POSTGRES_MAX_CONNECTIONS:-200} \
           -c shared_buffers=${POSTGRES_SHARED_BUFFERS:-512MB} \

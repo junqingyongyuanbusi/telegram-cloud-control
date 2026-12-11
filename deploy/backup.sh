@@ -90,6 +90,12 @@ pushgateway_candidates() {
 # push_metrics <group> <指标文本>
 push_metrics() {
   local group="$1" body="$2" base
+  case "${BACKUP_PUSHGATEWAY_URL:-}" in
+    off|OFF|none|NONE|disabled|DISABLED)
+      log "已跳过 pushgateway 上报（BACKUP_PUSHGATEWAY_URL=${BACKUP_PUSHGATEWAY_URL}）"
+      return 0
+      ;;
+  esac
   while IFS= read -r base; do
     [ -n "$base" ] || continue
     if printf '%s\n' "$body" | curl -fsS --max-time 10 --data-binary @- "$base/metrics/job/backup/kind/$group" >/dev/null 2>&1; then
@@ -153,10 +159,10 @@ report_redis_result() {
 pg_dump_to() {
   local target="$1"
   if [ "$BACKUP_MODE" = "docker" ]; then
-    "${COMPOSE[@]}" exec -T "$BACKUP_COMPOSE_SERVICE" \
+    run_with_timeout "${COMPOSE[@]}" exec -T "$BACKUP_COMPOSE_SERVICE" \
       pg_dump -Fc -U "$PGUSER" -d "$PGDATABASE" > "$target"
   else
-    pg_dump -Fc -h "${PGHOST:-127.0.0.1}" -p "${PGPORT:-55432}" -U "$PGUSER" -d "$PGDATABASE" > "$target"
+    run_with_timeout pg_dump -Fc -h "${PGHOST:-127.0.0.1}" -p "${PGPORT:-55432}" -U "$PGUSER" -d "$PGDATABASE" > "$target"
   fi
 }
 
@@ -173,10 +179,10 @@ pg_basebackup_to() {
   # 代价与前提：base-*.tar.gz 单独不能恢复，必须连同 WAL 归档一起用；恢复步骤见
   # deploy/postgres-backup.md，do_base 里也会检查 archive_mode。
   if [ "$BACKUP_MODE" = "docker" ]; then
-    "${COMPOSE[@]}" exec -T "$BACKUP_COMPOSE_SERVICE" \
+    run_with_timeout "${COMPOSE[@]}" exec -T "$BACKUP_COMPOSE_SERVICE" \
       pg_basebackup -D - -Ft -z -X none -c fast -U "$PGUSER" > "$target"
   else
-    pg_basebackup -D - -Ft -z -X none -c fast \
+    run_with_timeout pg_basebackup -D - -Ft -z -X none -c fast \
       -h "${PGHOST:-127.0.0.1}" -p "${PGPORT:-55432}" -U "$PGUSER" > "$target"
   fi
 }
@@ -230,7 +236,7 @@ run_backup() {
   local kind="$1" target="$2" runner="$3"
   log "开始${kind}备份 -> $target"
   rm -f "$target.part"
-  if ! run_with_timeout "$runner" "$target.part"; then
+  if ! "$runner" "$target.part"; then
     rm -f "$target.part"
     err "${kind}备份失败（命令非 0 退出或超过 ${BACKUP_TIMEOUT_SECONDS} 秒）"
     return 1
