@@ -76,6 +76,31 @@ def decrypt_secret(ciphertext: str) -> str:
         raise ValueError("无法解密：请检查 SESSION_ENCRYPTION_KEY 是否与写入时一致") from exc
 
 
+# ---------------- 个人 API Key（CLI / AI 助手） ----------------
+
+API_KEY_PREFIX = "tgcc_"
+
+
+def hash_api_key(raw: str) -> str:
+    return hashlib.sha256((raw or "").encode("utf-8")).hexdigest()
+
+
+def is_api_key_token(token: Optional[str]) -> bool:
+    return bool(token) and str(token).startswith(API_KEY_PREFIX)
+
+
+def mask_api_key(tail: str) -> str:
+    suffix = (tail or "")[-5:]
+    return f"{API_KEY_PREFIX}{'•' * 24}{suffix}"
+
+
+def generate_api_key() -> tuple[str, str, str, str]:
+    """生成一把新的个人 API Key，返回 `(plaintext, key_tail, key_hash, key_enc)`。"""
+    plaintext = f"{API_KEY_PREFIX}{secrets.token_hex(24)}"
+    key_tail = plaintext[-5:]
+    return plaintext, key_tail, hash_api_key(plaintext), encrypt_secret(plaintext)
+
+
 # ---------------- 脱敏 ----------------
 
 def mask_phone(phone: Optional[str]) -> str:

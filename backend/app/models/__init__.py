@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from app.models.account import AccountAssignment, AccountGroup, AccountImport, Proxy, TgAccount
+from app.models.api_key import UserApiKey
 from app.models.audit import AuditLog
 from app.models.base import Base
 from app.models.bot import Bot
@@ -59,6 +60,7 @@ __all__ = [
     "Base",
     "CampaignSchedule",
     "User",
+    "UserApiKey",
     "UserRole",
     "TgAccount",
     "AccountGroup",

@@ -1000,6 +1000,7 @@ class CampaignTasksMixin:
         self._ensure_sendable(account)
         await self._throttle_gate(account, task)
         payload = dict(task.payload or {})
+        await self._gate_send_window(task, payload)
         material_id = payload.get("material_id")
         material_name = str(payload.get("material_name") or "").strip()
         if not material_id and not material_name:

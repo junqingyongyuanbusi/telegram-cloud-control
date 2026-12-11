@@ -38,6 +38,21 @@ export interface TokenResponse {
   user: UserOut;
 }
 
+export interface ApiKeyMetaOut {
+  prefix: string;
+  tail: string;
+  masked: string;
+  rotated_at: string;
+  last_used_at: string | null;
+  last_used_ip: string;
+  api_base_url: string;
+  cli_package_url: string;
+}
+
+export interface ApiKeyRevealOut extends ApiKeyMetaOut {
+  api_key: string;
+}
+
 export interface OkResponse {
   ok: boolean;
   message: string;
@@ -1643,10 +1658,12 @@ export interface CampaignScheduleOut {
   action_label: string;
   target_summary: string;
   interval_minutes: number;
-  /** interval = 每 N 分钟；daily = 每天固定时刻 */
-  repeat_kind: 'interval' | 'daily';
+  /** interval = 每 N 分钟；daily = 每天固定时刻；once = 指定时间跑一次 */
+  repeat_kind: 'interval' | 'daily' | 'once';
   /** HH:MM，本机时区；repeat_kind=daily 时生效 */
   daily_time: string;
+  /** ISO-8601 带时区；repeat_kind=once 时生效 */
+  run_at?: string | null;
   /** 0 = 不限次数；7 = 自动跑满 7 次后自动停用 */
   total_runs: number;
   /** 已自动执行的次数（手动立即执行不计） */
@@ -1665,8 +1682,9 @@ export interface ScheduleCreateRequest {
   action: string;
   name?: string;
   interval_minutes: number;
-  repeat_kind?: 'interval' | 'daily';
+  repeat_kind?: 'interval' | 'daily' | 'once';
   daily_time?: string;
+  run_at?: string | null;
   total_runs?: number;
   send_window?: string;
   start_in_minutes?: number;
@@ -1677,8 +1695,9 @@ export interface ScheduleCreateRequest {
 export interface ScheduleUpdateRequest {
   name?: string;
   interval_minutes?: number;
-  repeat_kind?: 'interval' | 'daily';
+  repeat_kind?: 'interval' | 'daily' | 'once';
   daily_time?: string;
+  run_at?: string | null;
   total_runs?: number;
   send_window?: string;
   enabled?: boolean;

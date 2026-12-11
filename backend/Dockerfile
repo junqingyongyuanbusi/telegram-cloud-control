@@ -9,6 +9,20 @@
 # 密钥不进镜像：.env 被 .dockerignore 排除，配置全部由 compose 的
 # env_file(.env) / environment 在运行时注入（pydantic-settings 优先读环境变量）。
 
+# 阶段 1：编译并打包自托管 Node.js CLI（tgcc-cli.tgz），复用前端已缓存的 node:24-alpine 基础镜像
+FROM node:24-alpine AS cli-builder
+WORKDIR /cli
+COPY cli/package.json cli/package-lock.json* ./
+RUN npm ci --no-audit --no-fund || npm install --no-audit --no-fund
+COPY cli/tsconfig.json cli/README.md ./
+COPY cli/src ./src
+COPY cli/skills ./skills
+RUN npm run build \
+ && mkdir -p /out \
+ && TARBALL="$(npm pack --pack-destination /out | tail -n 1)" \
+ && mv "/out/${TARBALL}" /out/tgcc-cli.tgz
+
+# 阶段 2：Python 运行时镜像
 FROM python:3.12-slim
 
 ENV PYTHONUNBUFFERED=1 \
@@ -41,6 +55,8 @@ COPY backend/app ./app
 COPY backend/alembic ./alembic
 COPY backend/alembic.ini ./
 COPY backend/entrypoint.sh ./
+# 自托管 CLI 安装包（供 GET /api/cli/package.tgz 分发，仅 ~33KB）
+COPY --from=cli-builder /out/tgcc-cli.tgz /app/cli-pack/tgcc-cli.tgz
 # VERSION 放最后一层：日常提交只更新版本号时不破坏依赖缓存，/app/VERSION 与 app/__init__.py 匹配
 COPY VERSION ./VERSION
 RUN chmod +x /app/entrypoint.sh \

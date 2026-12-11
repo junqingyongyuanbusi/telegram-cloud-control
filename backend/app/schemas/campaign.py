@@ -155,9 +155,11 @@ class GroupBroadcastRequest(BulkScopeRequest, _TextPoolMixin):
         default=True,
         description="执行中途账号冻结/失效/长限流或配额耗尽时，自动将剩余目标转派给同分组优先的替补账号",
     )
-
-
-    # ---- 内容形态：富文本 / 转发（可隐藏来源）/ 名片 ----
+    send_window: str = Field(
+        default="",
+        max_length=64,
+        description="发送时间窗（本机时区 HH:MM-HH:MM，如 09:00-22:00；留空不限）",
+    )
     parse_mode: str = Field(
         default="",
         pattern=r"^$|^(md|markdown|html)$",
@@ -270,6 +272,11 @@ class MaterialSendRequest(BulkScopeRequest):
     auto_handoff: bool = Field(
         default=True,
         description="执行中途账号冻结/失效/长限流或配额耗尽时，自动将剩余目标转派给同分组优先的替补账号",
+    )
+    send_window: str = Field(
+        default="",
+        max_length=64,
+        description="发送时间窗（本机时区 HH:MM-HH:MM，如 09:00-22:00；留空不限）",
     )
 
     @model_validator(mode="after")
@@ -699,7 +706,7 @@ SCHEDULE_ACTION_LABELS = {
 #: daily 模式的定点时刻：HH:MM（00:00 - 23:59）
 _DAILY_TIME_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
 
-SCHEDULE_REPEAT_KINDS = ("interval", "daily")
+SCHEDULE_REPEAT_KINDS = ("interval", "daily", "once")
 
 
 class ScheduleCreateRequest(BaseModel):
@@ -712,11 +719,12 @@ class ScheduleCreateRequest(BaseModel):
     action: str = Field(default="group_broadcast", description="bulk_pm / group_broadcast / material_send")
     name: str = Field(default="", max_length=64, description="计划名；留空则按动作和目标自动拼")
     interval_minutes: int = Field(default=30, ge=1, le=1440, description="每隔多少分钟跑一次（interval 模式）")
-    repeat_kind: str = Field(default="interval", description="interval = 每 N 分钟；daily = 每天定点")
+    repeat_kind: str = Field(default="interval", description="interval = 每 N 分钟；daily = 每天定点；once = 指定时间跑一次")
     daily_time: str = Field(default="", max_length=5, description="daily 模式的定点时刻 HH:MM（本机时区）")
-    total_runs: int = Field(default=0, ge=0, le=365, description="自动执行次数上限；0 = 不限，7 = 连续 7 次")
+    run_at: Optional[datetime] = Field(default=None, description="once 模式的一次性执行时间（ISO-8601 带时区）")
+    total_runs: int = Field(default=0, ge=0, le=365, description="自动执行次数上限；0 = 不限（once 模式默认 1）")
     send_window: str = Field(default="", max_length=64, description="发送时间窗，如 09:00-22:00；空 = 不限")
-    start_in_minutes: int = Field(default=0, ge=0, le=1440, description="多久后跑第一次；0 = 立刻（daily 模式按最近一次定点）")
+    start_in_minutes: int = Field(default=0, ge=0, le=1440, description="多久后跑第一次；0 = 立刻（daily/once 模式忽略）")
     enabled: bool = Field(default=True, description="建好就启用")
     payload: Dict[str, Any] = Field(default_factory=dict, description="对应动作的请求体")
 
@@ -743,6 +751,11 @@ class ScheduleCreateRequest(BaseModel):
             raise ValueError("repeat_kind=daily 时必须给 HH:MM 格式的 daily_time，例如 10:00")
         if self.daily_time and not _DAILY_TIME_RE.match(self.daily_time):
             raise ValueError("daily_time 格式应为 HH:MM，例如 10:00")
+        if self.repeat_kind == "once":
+            if self.run_at is None:
+                raise ValueError("repeat_kind=once 时必须提供 run_at（ISO-8601 时间，如 2026-12-15T10:00:00+08:00）")
+            if self.total_runs == 0:
+                self.total_runs = 1
         return self
 
 
@@ -751,8 +764,9 @@ class ScheduleUpdateRequest(BaseModel):
 
     name: Optional[str] = Field(default=None, max_length=64)
     interval_minutes: Optional[int] = Field(default=None, ge=1, le=1440)
-    repeat_kind: Optional[str] = Field(default=None, description="interval | daily")
+    repeat_kind: Optional[str] = Field(default=None, description="interval | daily | once")
     daily_time: Optional[str] = Field(default=None, max_length=5, description="daily 模式的定点时刻 HH:MM")
+    run_at: Optional[datetime] = Field(default=None, description="once 模式的一次性执行时间（ISO-8601 带时区）")
     total_runs: Optional[int] = Field(default=None, ge=0, le=365)
     send_window: Optional[str] = Field(default=None, max_length=64)
     enabled: Optional[bool] = None
@@ -781,6 +795,8 @@ class ScheduleUpdateRequest(BaseModel):
     def _require_daily_time(self):
         if self.repeat_kind == "daily" and not (self.daily_time or "").strip():
             raise ValueError("切到 daily 时必须同时给 daily_time，例如 10:00")
+        if self.repeat_kind == "once" and self.run_at is None:
+            raise ValueError("切到 once 时必须同时给 run_at（ISO-8601 时间）")
         return self
 
 
@@ -794,6 +810,7 @@ class ScheduleOut(ORMModel):
     interval_minutes: int
     repeat_kind: str = "interval"
     daily_time: str = ""
+    run_at: Optional[datetime] = None
     total_runs: int = 0
     scheduled_runs: int = 0
     send_window: str = ""

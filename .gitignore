@@ -9,10 +9,12 @@ venv/
 .ruff_cache/
 *.log
 
-# Node / frontend
+# Node / frontend / cli
 node_modules/
 frontend/dist/
 frontend/.vite/
+cli/dist/
+cli/dist-pack/
 npm-debug.log*
 
 # Env & secrets

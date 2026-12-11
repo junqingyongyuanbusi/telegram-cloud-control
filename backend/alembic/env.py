@@ -14,7 +14,8 @@ from app.config import settings
 from app.models import Base  # noqa: F401 - 注册全部表
 
 config = context.config
-config.set_main_option("sqlalchemy.url", settings.database_url)
+# configparser 会把 % 当作插值语法；口令含 URL 编码（如 %23 / %2B）时必须转义成 %%
+config.set_main_option("sqlalchemy.url", settings.database_url.replace("%", "%%"))
 
 if config.config_file_name is not None:
     fileConfig(config.config_file_name)

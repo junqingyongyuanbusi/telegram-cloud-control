@@ -16,7 +16,7 @@
  */
 import { Link } from 'react-router-dom';
 import { Tooltip } from 'antd';
-import { MenuFoldOutlined, MenuUnfoldOutlined, SearchOutlined } from '@ant-design/icons';
+import { KeyOutlined, MenuFoldOutlined, MenuUnfoldOutlined, SearchOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
 import ConnectionStatus from './ConnectionStatus';
 import LanguageToggle from './LanguageToggle';
@@ -34,6 +34,7 @@ export interface TopbarProps {
   searchShortcut?: string;
   wsStatus?: WsStatus;
   notifications?: NotificationBellProps;
+  onOpenApiKey?: () => void;
   user?: UserMenuProps;
 }
 
@@ -46,6 +47,7 @@ export function Topbar({
   searchShortcut = /Mac|iPhone|iPad/.test(navigator.platform || '') ? '⌘K' : 'Ctrl K',
   wsStatus,
   notifications,
+  onOpenApiKey,
   user,
 }: TopbarProps) {
   const { t } = useTranslation('shell');
@@ -94,6 +96,19 @@ export function Topbar({
 
         <LanguageToggle />
         <ThemeToggle />
+
+        {onOpenApiKey ? (
+          <Tooltip title={t('apiKeyModal.topbarTooltip')}>
+            <button
+              type="button"
+              className="app-icon-button"
+              onClick={onOpenApiKey}
+              aria-label={t('apiKeyModal.topbarTooltip')}
+            >
+              <KeyOutlined />
+            </button>
+          </Tooltip>
+        ) : null}
 
         {notifications ? <NotificationBell {...notifications} /> : null}
 

@@ -17,7 +17,7 @@ import logging
 from contextlib import asynccontextmanager
 from typing import AsyncIterator, List
 
-from fastapi import APIRouter, FastAPI
+from fastapi import APIRouter, FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import func, select
 
@@ -26,6 +26,7 @@ from app.api import metrics, sampler
 from app.api.bots import bot_tasks, manager
 from app.api.bots import webhook as webhook_router
 from app.api.routers import (
+    api_keys,
     browser,
     accounts,
     accounts_bulk,
@@ -34,6 +35,7 @@ from app.api.routers import (
     audit,
     auth,
     campaigns,
+    cli_meta,
     dashboard,
     dialogs,
     exports,
@@ -50,6 +52,7 @@ from app.api.routers import (
     ws,
 )
 from app.config import settings
+from app.core.request_ctx import reset_request_context, set_client_ip
 from app.db import SessionFactory
 from app.logging_conf import setup_logging
 from app.models import Bot, User, UserRole
@@ -188,6 +191,18 @@ def create_app() -> FastAPI:
         allow_headers=["*"],
     )
 
+    @app.middleware("http")
+    async def _bind_request_context(request: Request, call_next):
+        reset_request_context()
+        forwarded = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
+        real_ip = (request.headers.get("x-real-ip") or "").strip()
+        client_host = request.client.host if request.client else ""
+        set_client_ip(forwarded or real_ip or client_host)
+        try:
+            return await call_next(request)
+        finally:
+            reset_request_context()
+
     # 探测类：不带前缀
     app.include_router(health.router)
     app.include_router(browser.router)
@@ -197,6 +212,8 @@ def create_app() -> FastAPI:
     api = APIRouter(prefix="/api")
     for router in (
         auth.router,
+        api_keys.router,
+        cli_meta.router,
         dashboard.router,
         # ⚠️ /accounts/bulk/* 必须排在 /accounts/{account_id}/* 之前：
         # 否则 "bulk" 会被当成 account_id 去解析 UUID，直接 422。

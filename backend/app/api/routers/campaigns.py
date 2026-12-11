@@ -23,7 +23,7 @@ from pydantic import BaseModel
 from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import get_current_user, get_session, require_admin, visible_account_ids
+from app.api.deps import get_current_user, get_session, is_admin, require_admin, visible_account_ids
 from app.api.routers.accounts_bulk import scope_clause
 from app.api.routers import enum_value, publish_task_safely
 from app.api.routers.accounts_bulk import _resolve_accounts
@@ -76,7 +76,7 @@ from app.schemas.campaign import (
     ScheduleOut,
     ScheduleUpdateRequest,
 )
-from app.services.campaign_scheduler import fire_schedule, initial_next_run, next_daily_run
+from app.services.campaign_scheduler import fire_schedule, initial_next_run, next_daily_run, normalize_run_at
 from app.services.feishu_daily_summary import (
     generate_daily_summary,
     is_sent_for_date,
@@ -588,6 +588,7 @@ async def bulk_pm(
         "contact_first_name": payload.contact_first_name,
         "contact_last_name": payload.contact_last_name,
         "auto_handoff": payload.auto_handoff,
+        "send_window": (payload.send_window or "").strip(),
     }
     await _ensure_material(session, payload.material_id)
     round_robin = payload.dispatch == "round_robin"
@@ -628,6 +629,7 @@ async def group_broadcast(
         "drop_author": payload.drop_author,
         "ignore_active_hours": payload.ignore_active_hours,
         "auto_handoff": payload.auto_handoff,
+        "send_window": (payload.send_window or "").strip(),
     }
     # 目标群：单个（target_group）或多选（target_groups）。多选时按「一个群一批」逐个提交，
     # 每个群都只派给「确实在那个群里」的号——各群的在群号本来就不同。
@@ -694,6 +696,7 @@ async def material_send(
         "join_min_interval": payload.join_min_interval,
         "join_max_interval": payload.join_max_interval,
         "auto_handoff": payload.auto_handoff,
+        "send_window": (payload.send_window or "").strip(),
     }
     async def _plan_round_robin(accounts: List[TgAccount]) -> tuple[Dict[uuid.UUID, List[str]], List[str]]:
         return await _assign_targets_for_round_robin(
@@ -1499,6 +1502,7 @@ def _schedule_out(row: CampaignSchedule, names: dict) -> ScheduleOut:
         interval_minutes=row.interval_minutes,
         repeat_kind=row.repeat_kind,
         daily_time=row.daily_time,
+        run_at=getattr(row, "run_at", None),
         total_runs=row.total_runs,
         scheduled_runs=row.scheduled_runs,
         send_window=row.send_window,
@@ -1512,17 +1516,26 @@ def _schedule_out(row: CampaignSchedule, names: dict) -> ScheduleOut:
     )
 
 
+def _assert_schedule_access(user: User, row: CampaignSchedule) -> None:
+    """定时计划归属校验：admin 可管全部，operator 只管自己建的计划。"""
+    if is_admin(user):
+        return
+    if row.created_by != user.id:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="无权操作他人的定时计划")
+
+
 @router.get("/schedules", response_model=List[ScheduleOut], summary="定时计划列表")
 async def list_schedules(
     session: AsyncSession = Depends(get_session),
     user: User = Depends(get_current_user),
 ) -> List[ScheduleOut]:
     """页面下方「正在定时」那一块：按启用优先、下次执行时间排序。"""
+    stmt = select(CampaignSchedule)
+    if not is_admin(user):
+        stmt = stmt.where(CampaignSchedule.created_by == user.id)
     rows = list(
         await session.scalars(
-            select(CampaignSchedule).order_by(
-                CampaignSchedule.enabled.desc(), CampaignSchedule.next_run_at
-            )
+            stmt.order_by(CampaignSchedule.enabled.desc(), CampaignSchedule.next_run_at)
         )
     )
     names = {row.id: row.username for row in await session.scalars(select(User))}
@@ -1546,6 +1559,7 @@ async def create_schedule(
             )
         except MaterialNotFound as exc:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    normalized_run_at = normalize_run_at(payload.run_at) if payload.run_at is not None else None
     row = CampaignSchedule(
         name=payload.name.strip(),
         action=payload.action,
@@ -1553,6 +1567,7 @@ async def create_schedule(
         interval_minutes=payload.interval_minutes,
         repeat_kind=payload.repeat_kind,
         daily_time=payload.daily_time.strip(),
+        run_at=normalized_run_at,
         total_runs=payload.total_runs,
         send_window=payload.send_window.strip(),
         enabled=payload.enabled,
@@ -1561,6 +1576,7 @@ async def create_schedule(
             repeat_kind=payload.repeat_kind,
             daily_time=payload.daily_time.strip(),
             start_in_minutes=payload.start_in_minutes,
+            run_at=normalized_run_at,
         ),
         created_by=user.id,
     )
@@ -1576,6 +1592,7 @@ async def create_schedule(
             "interval_minutes": payload.interval_minutes,
             "repeat_kind": payload.repeat_kind,
             "daily_time": payload.daily_time,
+            "run_at": normalized_run_at.isoformat() if normalized_run_at else None,
             "total_runs": payload.total_runs,
         },
     )
@@ -1594,7 +1611,10 @@ async def update_schedule(
     row = await session.get(CampaignSchedule, schedule_id)
     if row is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="计划不存在")
+    _assert_schedule_access(user, row)
     data = payload.model_dump(exclude_unset=True)
+    if "run_at" in data and data["run_at"] is not None:
+        data["run_at"] = normalize_run_at(data["run_at"])
     for key, value in data.items():
         setattr(row, key, value)
     now = _now()
@@ -1602,8 +1622,11 @@ async def update_schedule(
     if data.get("enabled") is True and row.total_runs > 0 and row.scheduled_runs >= row.total_runs:
         row.scheduled_runs = 0
     # 节奏变了就按新节奏重算下次时间；重新启用且已过期时同理，避免一开开关就补跑
-    rhythm_changed = any(key in data for key in ("repeat_kind", "daily_time"))
-    if row.repeat_kind == "daily":
+    rhythm_changed = any(key in data for key in ("repeat_kind", "daily_time", "run_at"))
+    if row.repeat_kind == "once":
+        if row.run_at is not None and (rhythm_changed or data.get("enabled") is True):
+            row.next_run_at = normalize_run_at(row.run_at)
+    elif row.repeat_kind == "daily":
         if rhythm_changed or (data.get("enabled") is True and row.next_run_at <= now):
             try:
                 row.next_run_at = next_daily_run(now, row.daily_time)
@@ -1611,6 +1634,17 @@ async def update_schedule(
                 raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     elif rhythm_changed or (data.get("enabled") is True and row.next_run_at <= now):
         row.next_run_at = now + timedelta(minutes=max(1, int(row.interval_minutes or 30)))
+    audit_detail = {
+        k: (v.isoformat() if isinstance(v, datetime) else v) for k, v in data.items()
+    }
+    await write_audit(
+        session,
+        action="campaign.schedule_update",
+        user_id=user.id,
+        target_type="campaign_schedule",
+        target_id=str(row.id),
+        detail=audit_detail,
+    )
     await session.commit()
     await session.refresh(row)
     return _schedule_out(row, {})
@@ -1625,6 +1659,7 @@ async def delete_schedule(
     row = await session.get(CampaignSchedule, schedule_id)
     if row is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="计划不存在")
+    _assert_schedule_access(user, row)
     await write_audit(
         session,
         action="campaign.schedule_delete",
@@ -1648,9 +1683,81 @@ async def run_schedule_now(
     row = await session.get(CampaignSchedule, schedule_id)
     if row is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="计划不存在")
+    _assert_schedule_access(user, row)
+    await write_audit(
+        session,
+        action="campaign.schedule_run_now",
+        user_id=user.id,
+        target_type="campaign_schedule",
+        target_id=str(row.id),
+        detail={"action": row.action, "name": row.name},
+    )
     await fire_schedule(session, row, manual=True)
     await session.refresh(row)
     return _schedule_out(row, {user.id: user.username})
+
+
+@router.get("/my-summary", summary="当前用户可见范围的当日发布统计（不要求管理员）")
+async def my_daily_summary(
+    report_date: Optional[str] = Query(default=None, alias="date", description="统计日期 YYYY-MM-DD，默认东八区今天"),
+    session: AsyncSession = Depends(get_session),
+    user: User = Depends(get_current_user),
+) -> dict:
+    """按当前用户可见账号范围汇总当日触达任务状态，供普通员工与 CLI 复盘使用。"""
+    from zoneinfo import ZoneInfo
+
+    tz_name = settings.feishu_daily_summary_tz or "Asia/Shanghai"
+    tz = ZoneInfo(tz_name)
+    target = _parse_optional_date(report_date) or datetime.now(tz=tz).date()
+    start_local = datetime(target.year, target.month, target.day, tzinfo=tz)
+    end_local = start_local + timedelta(days=1)
+    start_utc = start_local.astimezone(timezone.utc)
+    end_utc = end_local.astimezone(timezone.utc)
+
+    campaign_types = (
+        TaskType.bulk_pm,
+        TaskType.group_broadcast,
+        TaskType.material_send,
+        TaskType.join_and_send,
+        TaskType.storm_chat,
+        TaskType.persona_chat,
+    )
+    conditions = [
+        Task.type.in_(campaign_types),
+        Task.created_at >= start_utc,
+        Task.created_at < end_utc,
+    ]
+    visible = await visible_account_ids(session, user)
+    clause = scope_clause(Task.account_id, visible)
+    if clause is not None:
+        conditions.append(clause)
+
+    rows = list((await session.scalars(select(Task).where(*conditions))).all())
+    batches: set[str] = set()
+    by_status: Dict[str, int] = {}
+    sent_targets = 0
+    failed_targets = 0
+    for row in rows:
+        st = enum_value(row.status)
+        by_status[st] = by_status.get(st, 0) + 1
+        bid = str((row.payload or {}).get("batch_id") or "")
+        if bid:
+            batches.add(bid)
+        res = row.result or {}
+        if isinstance(res, dict):
+            sent_targets += int(res.get("sent") or 0)
+            failed_targets += int(res.get("failed") or 0)
+
+    return {
+        "date": target.isoformat(),
+        "timezone": tz_name,
+        "scope": "all" if visible is None else f"{len(visible)} accounts",
+        "batch_total": len(batches),
+        "task_total": len(rows),
+        "by_status": by_status,
+        "sent_targets": sent_targets,
+        "failed_targets": failed_targets,
+    }
 
 
 # ---------------------------------------------------------------- 每日发布总结（飞书 21:00）

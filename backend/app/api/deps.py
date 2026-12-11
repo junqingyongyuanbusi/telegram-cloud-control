@@ -11,21 +11,24 @@ from __future__ import annotations
 
 import logging
 import uuid
+from datetime import datetime, timedelta, timezone
 from typing import AsyncIterator, Iterable, List, Optional, Sequence, Set
 
-from fastapi import Depends, HTTPException, status
+from fastapi import Depends, Header, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import security
+from app.core.request_ctx import get_auth_via, get_client_ip, set_auth_via
 from app.db import SessionFactory
-from app.models import AccountAssignment, Dialog, DialogChannel, User, UserRole
+from app.models import AccountAssignment, Dialog, DialogChannel, User, UserApiKey, UserRole
 
 logger = logging.getLogger(__name__)
 
 #: auto_error=False：缺 Authorization 头时我们自己回 401（而不是 FastAPI 默认的 403）
-bearer_scheme = HTTPBearer(auto_error=False, description="登录 /api/auth/login 拿到的 JWT")
+bearer_scheme = HTTPBearer(auto_error=False, description="登录 /api/auth/login 拿到的 JWT 或个人 API Key（tgcc_...）")
+_API_KEY_TOUCH_INTERVAL = timedelta(seconds=60)
 
 
 async def get_session() -> AsyncIterator[AsyncSession]:
@@ -46,8 +49,46 @@ def _unauthorized(detail: str) -> HTTPException:
     )
 
 
+async def _touch_api_key_usage(session: AsyncSession, key_row: UserApiKey) -> None:
+    """节流更新 API Key 最近使用时间与来源 IP（每 60 秒最多写库一次）。"""
+    now = datetime.now(tz=timezone.utc)
+    if key_row.last_used_at is not None and (now - key_row.last_used_at) < _API_KEY_TOUCH_INTERVAL:
+        return
+    ip = get_client_ip()
+    try:
+        await session.execute(
+            update(UserApiKey)
+            .where(UserApiKey.id == key_row.id)
+            .values(last_used_at=now, last_used_ip=ip)
+        )
+        await session.commit()
+    except Exception:  # noqa: BLE001 - 更新时间戳失败不阻塞业务请求
+        logger.debug("更新 API Key 最近使用时间失败 key_id=%s", key_row.id, exc_info=True)
+        try:
+            await session.rollback()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+async def load_user_by_api_key(session: AsyncSession, raw_key: str) -> Optional[User]:
+    """按 SHA-256 哈希校验个人 API Key 并取回所属用户；无效或停用返回 None。"""
+    if not security.is_api_key_token(raw_key):
+        return None
+    key_hash = security.hash_api_key(raw_key)
+    key_row = await session.scalar(select(UserApiKey).where(UserApiKey.key_hash == key_hash))
+    if key_row is None:
+        return None
+    user = await session.scalar(select(User).where(User.id == key_row.user_id))
+    if user is None or not user.is_active:
+        return None
+    await _touch_api_key_usage(session, key_row)
+    return user
+
+
 async def load_user_by_token(session: AsyncSession, token: str) -> Optional[User]:
-    """解析 JWT 并取回用户；令牌无效、用户不存在或已停用都返回 None。"""
+    """解析 JWT 或个人 API Key（tgcc_...）并取回用户；无效或停用返回 None。"""
+    if security.is_api_key_token(token):
+        return await load_user_by_api_key(session, token)
     payload = security.decode_access_token(token)
     if not payload:
         return None
@@ -66,14 +107,30 @@ async def load_user_by_token(session: AsyncSession, token: str) -> Optional[User
 
 async def get_current_user(
     credentials: Optional[HTTPAuthorizationCredentials] = Depends(bearer_scheme),
+    x_api_key: Optional[str] = Header(default=None, alias="X-API-Key"),
     session: AsyncSession = Depends(get_session),
 ) -> User:
-    """解析 `Authorization: Bearer <JWT>`，无效一律 401。"""
-    if credentials is None or not credentials.credentials:
-        raise _unauthorized("缺少访问令牌：请先登录并在 Authorization 头里带上 Bearer <token>")
-    user = await load_user_by_token(session, credentials.credentials)
+    """解析 `Authorization: Bearer <JWT|tgcc_...>` 或 `X-API-Key: tgcc_...`，无效一律 401。"""
+    raw_token = (credentials.credentials if credentials and credentials.credentials else "") or (x_api_key or "").strip()
+    if not raw_token:
+        raise _unauthorized("缺少访问令牌：请在 Authorization 头带 Bearer <JWT|tgcc_...> 或传 X-API-Key")
+    is_key = security.is_api_key_token(raw_token)
+    user = await load_user_by_token(session, raw_token)
     if user is None:
+        if is_key:
+            raise _unauthorized("API Key 无效、已被轮换或账号已停用")
         raise _unauthorized("访问令牌无效或已过期，请重新登录")
+    set_auth_via("api_key" if is_key else "jwt")
+    return user
+
+
+async def require_jwt_user(user: User = Depends(get_current_user)) -> User:
+    """仅限控制台 JWT 登录态执行（如 Reveal / Rotate API Key）。"""
+    if get_auth_via() == "api_key":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="该操作仅限网页登录态（JWT），不可通过 API Key 调用",
+        )
     return user
 
 
@@ -153,8 +210,10 @@ async def assert_dialog_access(session: AsyncSession, user: User, dialog: Dialog
 __all__ = [
     "get_session",
     "get_current_user",
+    "require_jwt_user",
     "require_admin",
     "is_admin",
+    "load_user_by_api_key",
     "load_user_by_token",
     "visible_account_ids",
     "visible_account_id_set",

@@ -12,17 +12,18 @@
  */
 import { Avatar, Dropdown, Space, Tag, Typography } from 'antd';
 import type { MenuProps } from 'antd';
-import { LogoutOutlined, UserOutlined } from '@ant-design/icons';
+import { KeyOutlined, LogoutOutlined, UserOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
 
 export interface UserMenuProps {
   name: string;
   roleLabel?: string;
   isAdmin?: boolean;
+  onOpenApiKey?: () => void;
   onLogout: () => void;
 }
 
-export function UserMenu({ name, roleLabel, isAdmin = false, onLogout }: UserMenuProps) {
+export function UserMenu({ name, roleLabel, isAdmin = false, onOpenApiKey, onLogout }: UserMenuProps) {
   const { t } = useTranslation('shell');
   const items: MenuProps['items'] = [
     {
@@ -39,6 +40,17 @@ export function UserMenu({ name, roleLabel, isAdmin = false, onLogout }: UserMen
       ),
     },
     { type: 'divider' },
+    ...(onOpenApiKey
+      ? [
+          {
+            key: 'api-key',
+            icon: <KeyOutlined />,
+            label: t('userMenu.apiKey'),
+            onClick: onOpenApiKey,
+          },
+          { type: 'divider' as const },
+        ]
+      : []),
     {
       key: 'logout',
       icon: <LogoutOutlined />,

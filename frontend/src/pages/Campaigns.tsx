@@ -1958,9 +1958,11 @@ function SchedulePanel({ refreshKey = 0 }: { refreshKey?: number }) {
               <span className="tg-muted">{resolveEnumLabel(`taskType.${row.action}`, row.action_label, row.action)}</span>
               <span className="tg-mono tg-muted">{row.target_summary}</span>
               <span className="tg-muted">
-                {row.repeat_kind === 'daily'
-                  ? t('campaigns:schedulePanel.dailyAt', { time: row.daily_time })
-                  : t('campaigns:schedulePanel.everyMinutes', { minutes: row.interval_minutes })}
+                {row.repeat_kind === 'once'
+                  ? `一次性 · ${formatTime(row.run_at || row.next_run_at)}`
+                  : row.repeat_kind === 'daily'
+                    ? t('campaigns:schedulePanel.dailyAt', { time: row.daily_time })
+                    : t('campaigns:schedulePanel.everyMinutes', { minutes: row.interval_minutes })}
               </span>
               {row.send_window ? <span className="tg-muted">{t('campaigns:schedulePanel.window', { window: row.send_window })}</span> : null}
               <span className="tg-muted">

@@ -25,6 +25,7 @@ import { useBreakpoint } from '../../hooks/useMediaQuery';
 import { useLocalStorage } from '../../hooks/useLocalStorage';
 import { useWebSocket } from '../../hooks/useWebSocket';
 import { ErrorBoundary } from '../ErrorBoundary';
+import { ApiKeyModal } from '../ApiKeyModal';
 import { PageSkeleton } from '../LoadingSkeleton';
 import Forbidden from '../Forbidden';
 
@@ -47,6 +48,7 @@ export function AppShell() {
   const [userCollapsed, setUserCollapsed] = useLocalStorage<boolean | null>(SIDEBAR_STORAGE_KEY, null);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
+  const [apiKeyOpen, setApiKeyOpen] = useState(false);
 
   const shell = useShellData();
 
@@ -139,10 +141,12 @@ export function AppShell() {
             onMarkAllRead: () => void shell.markAllRead(),
             onNavigate: (link) => navigate(link),
           }}
+          onOpenApiKey={() => setApiKeyOpen(true)}
           user={{
             name: user?.display_name || user?.username || t('common:notLoggedIn'),
             roleLabel: user ? t(`enums:userRole.${user.role}`, { defaultValue: user.role }) : '—',
             isAdmin,
+            onOpenApiKey: () => setApiKeyOpen(true),
             onLogout: () => void logout(),
           }}
         />
@@ -161,6 +165,7 @@ export function AppShell() {
       </div>
 
       <GlobalSearch open={searchOpen} onClose={() => setSearchOpen(false)} />
+      <ApiKeyModal open={apiKeyOpen} onClose={() => setApiKeyOpen(false)} />
     </div>
   );
 }

@@ -13,6 +13,8 @@ import type {
   AccountSummary,
   AccountUpdate,
   AccountMatrixState,
+  ApiKeyMetaOut,
+  ApiKeyRevealOut,
   BulkAccountRequest,
   BulkAction,
   CampaignScheduleOut,
@@ -135,6 +137,10 @@ export const authApi = {
     ),
   me: () => api.get<UserOut>('/api/auth/me', undefined, { silent: true }),
   logout: () => api.post<OkResponse>('/api/auth/logout', {}, { silent: true, authRedirect: false }),
+  getApiKey: () => api.get<ApiKeyMetaOut>('/api/auth/api-key'),
+  revealApiKey: () => api.post<ApiKeyRevealOut>('/api/auth/api-key/reveal', {}),
+  rotateApiKey: (reveal = true) =>
+    api.post<ApiKeyRevealOut | ApiKeyMetaOut>('/api/auth/api-key/rotate', { reveal }),
 };
 
 // ---------------------------------------------------------------- 工作台

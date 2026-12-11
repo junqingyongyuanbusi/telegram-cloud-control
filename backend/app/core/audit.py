@@ -7,6 +7,7 @@ from typing import Any, Optional
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.request_ctx import get_auth_via, get_client_ip
 from app.models import AuditLog
 
 
@@ -22,6 +23,14 @@ async def write_audit(
     detail: Optional[Any] = None,
     client_ip: str = "",
 ) -> AuditLog:
+    via = get_auth_via()
+    resolved_ip = (client_ip or get_client_ip() or "")[:64]
+    enriched_detail = detail
+    if via == "api_key":
+        if isinstance(detail, dict):
+            enriched_detail = {**detail, "_via": "api_key"}
+        elif detail is None:
+            enriched_detail = {"_via": "api_key"}
     log = AuditLog(
         action=action,
         user_id=user_id,
@@ -29,8 +38,8 @@ async def write_audit(
         bot_id=bot_id,
         target_type=target_type,
         target_id=str(target_id or ""),
-        detail=detail,
-        client_ip=client_ip,
+        detail=enriched_detail,
+        client_ip=resolved_ip,
     )
     session.add(log)
     await session.flush()
@@ -39,6 +48,12 @@ async def write_audit(
 
 ACTION_LABELS = {
     "login": "登录控制台",
+    "api_key.create": "生成 API 密钥",
+    "api_key.rotate": "轮换 API 密钥",
+    "campaign.schedule_create": "新建定时计划",
+    "campaign.schedule_update": "修改定时计划",
+    "campaign.schedule_delete": "删除定时计划",
+    "campaign.schedule_run_now": "立即执行定时计划",
     "account.create": "新建账号",
     "account.login_start": "发起登录",
     "account.login_code": "提交验证码",

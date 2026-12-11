@@ -60,9 +60,20 @@ def next_daily_run(now: datetime, daily_time: str) -> datetime:
     return candidate.astimezone(timezone.utc)
 
 
+def normalize_run_at(run_at: datetime) -> datetime:
+    """把 run_at 统一转成带 UTC 时区的 datetime；无时区时按本机时区解释。"""
+    if run_at.tzinfo is None:
+        local_tz = datetime.now().astimezone().tzinfo
+        return run_at.replace(tzinfo=local_tz).astimezone(timezone.utc)
+    return run_at.astimezone(timezone.utc)
+
+
 def next_run_for(schedule: CampaignSchedule, now: datetime) -> datetime:
     """按计划节奏算下一次执行时间；daily 配置损坏时退回间隔模式，别把调度循环拖死。"""
-    if str(getattr(schedule, "repeat_kind", "interval") or "interval") == "daily":
+    kind = str(getattr(schedule, "repeat_kind", "interval") or "interval")
+    if kind == "once":
+        return now
+    if kind == "daily":
         try:
             return next_daily_run(now, str(getattr(schedule, "daily_time", "") or ""))
         except ValueError:
@@ -78,8 +89,11 @@ def initial_next_run(
     repeat_kind: str,
     daily_time: str,
     start_in_minutes: int,
+    run_at: Optional[datetime] = None,
 ) -> datetime:
-    """建计划时的首次执行时间：daily 取 start 之后最近一个定点，interval 保持旧的 start 语义。"""
+    """建计划时的首次执行时间：once 取 run_at，daily 取 start 之后最近定点，interval 保持旧语义。"""
+    if repeat_kind == "once" and run_at is not None:
+        return normalize_run_at(run_at)
     base = now + timedelta(minutes=max(0, int(start_in_minutes or 0)))
     if repeat_kind == "daily":
         return next_daily_run(base, daily_time)
@@ -112,7 +126,11 @@ async def _dispatch(session, schedule: CampaignSchedule) -> int:
         raise ValueError("计划没有记录创建人，无法解析账号范围")
     user = await session.get(User, schedule.created_by)
     if user is None:
-        raise ValueError("计划的创建人已被删除，请重建计划")
+        schedule.enabled = False
+        raise ValueError("计划的创建人已被删除，计划已自动停用")
+    if not user.is_active:
+        schedule.enabled = False
+        raise ValueError("计划的创建人已被停用，计划已自动停用")
 
     # 每次提交现生成 batch_id / account_index，计划里存的那份作废
     raw = {
@@ -120,6 +138,9 @@ async def _dispatch(session, schedule: CampaignSchedule) -> int:
         for key, value in dict(schedule.payload or {}).items()
         if key not in {"batch_id", "account_index", "account_count"}
     }
+    # 计划级别配置了 send_window 时透传给对应动作，确保 Worker 时间窗门禁真实生效
+    if (schedule.send_window or "").strip() and not str(raw.get("send_window") or "").strip():
+        raw["send_window"] = schedule.send_window.strip()
     # 同名素材组原样传给端点：worker 每发一个目标现挑一条，不同账号、不同群不同内容。
     request = request_cls(**raw)
     result = await endpoint(request, session=session, user=user)
@@ -152,10 +173,11 @@ async def fire_schedule(session, schedule: CampaignSchedule, *, manual: bool = F
     if not manual:
         schedule.scheduled_runs = (schedule.scheduled_runs or 0) + 1
         schedule.next_run_at = next_run_for(schedule, now)
+        kind = str(getattr(schedule, "repeat_kind", "interval") or "interval")
         total = int(schedule.total_runs or 0)
-        if total > 0 and schedule.scheduled_runs >= total:
+        if kind == "once" or (total > 0 and schedule.scheduled_runs >= total):
             schedule.enabled = False
-            logger.info("定时计划已跑满 %s 次，自动停止 schedule=%s", total, schedule.id)
+            logger.info("定时计划已完成（kind=%s runs=%s），自动停止 schedule=%s", kind, schedule.scheduled_runs, schedule.id)
     await session.commit()
 
 

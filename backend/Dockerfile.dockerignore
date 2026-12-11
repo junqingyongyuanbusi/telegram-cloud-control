@@ -10,5 +10,15 @@ backend/*
 !backend/app/**
 !backend/alembic
 !backend/alembic/**
+!cli
+cli/*
+!cli/package.json
+!cli/package-lock.json
+!cli/tsconfig.json
+!cli/README.md
+!cli/src
+!cli/src/**
+!cli/skills
+!cli/skills/**
 **/__pycache__
 **/*.py[cod]

@@ -150,5 +150,17 @@ setup-hooks:
 bump:
 	$(PY) scripts/bump_version.py --next
 
+## 编译 Node.js CLI（cli/）
+cli-build:
+	cd cli && npm install && npm run build
+
+## 运行 Node.js CLI 单元测试
+cli-test:
+	cd cli && npm test
+
+## 打出 CLI 自托管安装包（cli/dist-pack/tgcc-cli.tgz，供 /api/cli/package.tgz 分发）
+cli-pack:
+	bash scripts/build_cli_pack.sh
+
 .PHONY: help up down logs ps migrate revision admin monitoring backup restore dev-api dev-worker dev-web psql check \
-	stack-up stack-down stack-status smoke e2e console-check config-check setup-hooks bump
+	stack-up stack-down stack-status smoke e2e console-check config-check setup-hooks bump cli-build cli-test cli-pack
