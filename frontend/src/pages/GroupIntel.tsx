@@ -23,6 +23,7 @@ import {
 import type { ColumnsType } from 'antd/es/table';
 import {
   CloudUploadOutlined,
+  DownloadOutlined,
   ReloadOutlined,
   SearchOutlined,
 } from '@ant-design/icons';
@@ -30,10 +31,11 @@ import { useNavigate } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { CopyableText, DataTable, FilterBar, PageContainer, RelativeTime, SoftTag } from '../components';
 import { isEnglish } from '../i18n';
+import { downloadBlob } from '../utils/download';
 import { toast } from '../utils/feedback';
 import { formatNumber } from '../utils/format';
 import { languageLabel, languageOptions } from '../utils/region';
-import { groupIntelApi } from '../api/endpoints';
+import { exportApi, groupIntelApi } from '../api/endpoints';
 import GroupCollectPanel from './GroupCollectPanel';
 import { useAsyncData } from '../hooks/useAsyncData';
 import { buildActiveFilters, useTableQuery } from '../hooks/useTableQuery';
@@ -195,6 +197,7 @@ export default function GroupIntel() {
   }, [preciseBatchId, preciseTaskId]);
 
   const [syncingJoin, setSyncingJoin] = useState(false);
+  const [exportingCsv, setExportingCsv] = useState(false);
   const profiles = useAsyncData(
     () =>
       groupIntelApi.profiles({
@@ -209,6 +212,58 @@ export default function GroupIntel() {
       }),
     [q.paramsKey, q.sort, q.order],
   );
+
+  const trimmedDraftKeyword = draftKeyword.trim();
+  const hasPendingKeyword = trimmedDraftKeyword !== q.filters.q;
+  const hasActiveFilters = Boolean(
+    q.filters.q || q.filters.kind || q.filters.speakable || q.filters.language,
+  );
+  const profileTotal = profiles.data?.total ?? 0;
+  const exportDisabled = !profiles.loading && !hasPendingKeyword && profileTotal === 0;
+  const exportTooltip = hasPendingKeyword
+    ? t('groupIntel:actions.exportCsvPendingTooltip')
+    : profileTotal === 0
+      ? t('groupIntel:actions.exportCsvEmptyTooltip')
+      : hasActiveFilters
+        ? t('groupIntel:actions.exportCsvFilteredTooltip', { count: profileTotal })
+        : t('groupIntel:actions.exportCsvAllTooltip', { count: profileTotal });
+
+  const handleExportProfiles = async () => {
+    const effectiveQ = draftKeyword.trim();
+    if (effectiveQ !== q.filters.q) {
+      q.setFilter('q', effectiveQ);
+    }
+    setExportingCsv(true);
+    try {
+      const res = await exportApi.groupProfiles({
+        q: effectiveQ || undefined,
+        kind: q.filters.kind || undefined,
+        speakable: q.filters.speakable || undefined,
+        language: q.filters.language || undefined,
+        sort: q.sort ?? undefined,
+        order: q.order ?? undefined,
+      });
+      if (res.total === 0) {
+        toast.warning(t('groupIntel:profiles.exportEmptyWarning'));
+        return;
+      }
+      downloadBlob(res.blob, res.filename);
+      if (res.truncated) {
+        toast.warning(t('groupIntel:profiles.exportTruncated'));
+      } else {
+        toast.success(
+          t('groupIntel:profiles.exportSuccess', {
+            total: res.total ?? t('groupIntel:profiles.exportAll'),
+            filename: res.filename,
+          }),
+        );
+      }
+    } catch {
+      /* client 已统一提示 */
+    } finally {
+      setExportingCsv(false);
+    }
+  };
 
   // 把当前关键词下的可发言群链接带到「加群」页：邀请链接优先，公开群退化为 @username
   const syncSpeakableToJoin = async () => {
@@ -481,6 +536,19 @@ export default function GroupIntel() {
               onClick={() => void syncSpeakableToJoin()}
             >
               {t('groupIntel:actions.syncToJoin')}
+            </Button>
+          </Tooltip>
+        }
+        exportAction={
+          <Tooltip title={exportTooltip}>
+            <Button
+              size="small"
+              icon={<DownloadOutlined />}
+              loading={exportingCsv}
+              disabled={exportDisabled}
+              onClick={() => void handleExportProfiles()}
+            >
+              {t('common:exportCsv')}
             </Button>
           </Tooltip>
         }

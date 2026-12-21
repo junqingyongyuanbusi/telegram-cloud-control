@@ -1,4 +1,5 @@
 import { Command } from "commander";
+import { addGroupProfileExportOptions, buildGroupProfileExportQuery } from "./export.js";
 import {
   buildScopePayload,
   compactObj,
@@ -40,8 +41,9 @@ export function registerGroupIntelCommands(program: Command): void {
     });
 
   gi.command("profiles")
-    .description("群档案列表（按语言/国家/人数/可发言筛选，GET /api/group-intel/profiles）")
+    .description("群档案列表（按类型/语言/国家/人数/可发言筛选，GET /api/group-intel/profiles）")
     .option("-q, --query <q>", "关键词")
+    .option("--kind <kind>", "群类型：megagroup | group | chat | channel")
     .option("--lang <language>", "语言码，如 vi / en / th / id / zh")
     .option("--country <country>", "国家筛选")
     .option("--min-members <n>", "最小成员数")
@@ -57,6 +59,7 @@ export function registerGroupIntelCommands(program: Command): void {
         await client.request("GET", "/api/group-intel/profiles", {
           query: compactObj({
             q: opts.query,
+            kind: opts.kind,
             language: opts.lang,
             country: opts.country,
             min_members: parseNumber(opts.minMembers),
@@ -360,6 +363,19 @@ export function registerGroupIntelCommands(program: Command): void {
         cmd,
       );
     });
+
+  addGroupProfileExportOptions(
+    gi
+      .command("export-profiles")
+      .description("导出群档案 CSV（支持筛选或全量导出，GET /api/export/group-profiles.csv）"),
+  ).action(async (opts, cmd) => {
+    const { client } = createClient(cmd);
+    const res = await client.download("/api/export/group-profiles.csv", {
+      query: buildGroupProfileExportQuery(opts),
+      outFile: opts.output || "./group_profiles.csv",
+    });
+    if (opts.output !== "-") emit(res, cmd);
+  });
 
   gi.command("export-members")
     .description("导出群成员 CSV（GET /api/group-intel/members.csv）")

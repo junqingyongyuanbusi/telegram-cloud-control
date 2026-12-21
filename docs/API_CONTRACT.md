@@ -388,6 +388,7 @@ GET /api/export/dialogs.csv?channel=&kind=&account_id=&bot_id=&q=&keyword=&only_
 GET /api/export/messages.csv?q=&channel=&kind=&account_id=&dialog_id=&direction=&status=&sort=&order=
 GET /api/export/tasks.csv?status=&type=&account_id=&bot_id=&only_failed=&sort=&order=
 GET /api/export/audit.csv?action=&user_id=&account_id=&bot_id=&sort=&order=
+GET /api/export/group-profiles.csv?q=&keyword=&account_id=&kind=&country=&language=&country_source=&min_members=&public_only=&speakable=&sort=&order=
 ```
 
 - 查询参数与对应列表接口完全一致（含 `sort`/`order`/`q`），但**不受 `page`/`page_size` 影响**：
@@ -412,6 +413,7 @@ GET /api/export/audit.csv?action=&user_id=&account_id=&bot_id=&sort=&order=
 | `messages.csv` | 时间、会话标题、账号、通道、方向、状态、发送人、正文、有媒体、媒体类型、TG消息ID、会话ID、消息ID |
 | `tasks.csv` | 建档时间、类型、状态、账号、Bot、优先级、尝试次数、最大尝试、Worker、错误、下次执行、开始时间、完成时间、创建人、任务ID |
 | `audit.csv` | 时间、动作、动作名、操作人、账号、目标类型、目标ID、详情、IP |
+| `group_profiles.csv` | 群名、用户名、群ID、群链接、邀请链接、类型、语言、国家/地区、发言权限、需入群审批、是否公开、成员数、已采成员、简介、来源、采集时间、最近校验时间 |
 
 时间列一律 ISO8601 带时区（`2026-09-28T13:11:32.898100+00:00`）。
 

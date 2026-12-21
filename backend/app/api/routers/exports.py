@@ -1,7 +1,7 @@
-"""CSV 导出：账号 / 会话 / 消息 / 任务 / 审计。
+"""CSV 导出：账号 / 会话 / 消息 / 任务 / 审计 / 群档案。
 
 契约（docs/API_CONTRACT.md 第 11 节）：
-- `GET /api/export/{accounts,dialogs,messages,tasks,audit}.csv`；
+- `GET /api/export/{accounts,dialogs,messages,tasks,audit,group-profiles}.csv`；
 - 查询参数与对应列表接口一致（筛选 + `sort`/`order` + `q`），但**不受 page/page_size 影响**：
   导出的就是当前筛选条件下的全部数据；
 - 流式响应：`text/csv; charset=utf-8`，首字节是 UTF-8 BOM（Excel 打开中文不乱码），
@@ -42,11 +42,17 @@ from app.api.routers import build_order_by, ensure_utc, enum_value
 from app.api.routers.accounts import ACCOUNT_SORT_FIELDS
 from app.api.routers.audit import AUDIT_SORT_FIELDS
 from app.api.routers.dialogs import DIALOG_SORT_FIELDS, MESSAGE_SORT_FIELDS, dialog_conditions
+from app.api.routers.group_intel import (
+    PROFILE_SORT,
+    profile_dedup_subquery,
+    profile_filter_conditions,
+)
 from app.api.routers.tasks import TASK_SORT_FIELDS, task_filter_conditions
 from app.core.audit import ACTION_LABELS, write_audit
 from app.db import SessionFactory
 from app.models import (
     ACCOUNT_STATUS_LABELS,
+    COLLECT_SOURCE_LABELS,
     CURRENT_TASK_LABELS,
     TASK_STATUS_LABELS,
     TASK_TYPE_LABELS,
@@ -57,6 +63,7 @@ from app.models import (
     Dialog,
     DialogChannel,
     DialogKind,
+    GroupProfile,
     Lease,
     Message,
     MessageDirection,
@@ -85,6 +92,29 @@ MESSAGE_STATUS_LABELS = {
     "pending": "待发送",
     "sent": "已发送",
     "failed": "发送失败",
+}
+GROUP_KIND_LABELS = {
+    "group": "普通群",
+    "megagroup": "超级群",
+    "channel": "频道",
+    "chat": "群聊",
+}
+GROUP_SEND_PERMISSION_LABELS = {
+    "open": "可发言",
+    "restricted": "禁言",
+    "pending": "待审批",
+    "unknown": "未校验",
+}
+GROUP_PROFILE_SOURCE_LABELS = {
+    **COLLECT_SOURCE_LABELS,
+    "profile_sync": "资料同步",
+    "precise_search": "精准检索",
+    "import": "导入",
+    "tme_preview": "t.me 公开页",
+    "collect_link": "按链接采集",
+    "keyword_search": "关键词检索",
+    "recommendation": "相似推荐",
+    "keyword_watch": "关键词监听",
 }
 
 
@@ -621,3 +651,132 @@ async def export_audit(
         filters={"action": action, "user_id": user_id, "account_id": account_id, "from": from_, "to": to},
     )
     return _csv_response("audit", AUDIT_HEADER, total, fetch, truncated=total > MAX_EXPORT_ROWS)
+
+
+# ---------------- 群档案 ----------------
+
+GROUP_PROFILE_HEADER = [
+    "群名", "用户名", "群ID", "群链接", "邀请链接", "类型", "语言", "国家/地区",
+    "发言权限", "需入群审批", "是否公开", "成员数", "已采成员", "简介", "来源",
+    "采集时间", "最近校验时间",
+]
+
+
+def _group_profile_row(profile: GroupProfile) -> list[Any]:
+    """把一条 GroupProfile 转为 CSV 导出行（Excel 友好：中文标签、无 @ 用户名、可点击群链接）。"""
+    username = (profile.username or "").strip().lstrip("@")
+    invite_link = (profile.invite_link or "").strip()
+    group_link = invite_link or (f"https://t.me/{username}" if username else "")
+    kind_value = (profile.kind or "").strip()
+    perm_value = (profile.send_permission or "").strip()
+    source_value = (profile.source or "").strip()
+    return [
+        profile.title or "",
+        username,
+        profile.tg_chat_id,
+        group_link,
+        invite_link,
+        GROUP_KIND_LABELS.get(kind_value, kind_value),
+        profile.language or "",
+        profile.country or "",
+        GROUP_SEND_PERMISSION_LABELS.get(perm_value, perm_value) if perm_value else "",
+        profile.join_request,
+        profile.is_public,
+        profile.member_count,
+        profile.member_sampled,
+        profile.about or "",
+        GROUP_PROFILE_SOURCE_LABELS.get(source_value, source_value),
+        _iso(profile.collected_at),
+        _iso(profile.last_verified_at),
+    ]
+
+
+@router.get("/group-profiles.csv", summary="导出群档案 CSV（支持筛选或全量导出）")
+async def export_group_profiles(
+    q: Optional[str] = Query(default=None, description="按群名/用户名/简介搜索"),
+    keyword: Optional[str] = Query(default=None, description="q 的别名"),
+    account_id: Optional[uuid.UUID] = Query(default=None),
+    kind: Optional[str] = Query(default=None, description="按群类型过滤，如 megagroup / group / chat / channel"),
+    country: Optional[str] = Query(default=None, description="按国家/地区代码过滤，如 TH / VN"),
+    language: Optional[str] = Query(default=None, description="按语言代码过滤，如 th / vi / en"),
+    country_source: Optional[str] = Query(
+        default=None, description="按国家来源过滤：target 检索目标回填 / inferred 文本推断"
+    ),
+    min_members: Optional[int] = Query(default=None, ge=0),
+    public_only: bool = Query(default=False, description="只看有公开用户名的群"),
+    speakable: bool = Query(
+        default=False,
+        description="只看能发言的讨论组/聊天室：排除频道、受限群与已禁言的群",
+    ),
+    sort: Optional[str] = Query(default=None),
+    order: Optional[str] = Query(default=None),
+    session: AsyncSession = Depends(get_session),
+    user: User = Depends(get_current_user),
+) -> StreamingResponse:
+    """导出群档案当前筛选结果（不传筛选参数则全量导出），与列表接口同口径去重与排序。"""
+    effective_q = q if (q and q.strip()) else keyword
+    ids = await visible_account_ids(session, user)
+    conditions, _ = profile_filter_conditions(
+        ids,
+        q=effective_q,
+        account_id=account_id,
+        kind=kind,
+        country=country,
+        language=language,
+        country_source=country_source,
+        min_members=min_members,
+        public_only=public_only,
+        speakable=speakable,
+    )
+    order_by = build_order_by(
+        sort=sort,
+        order=order,
+        mapping=PROFILE_SORT,
+        default_field="member_count",
+        default_order="desc",
+        nulls_last=True,
+        tiebreaker=GroupProfile.id,
+    )
+    total = int(
+        await session.scalar(
+            select(func.count(func.distinct(GroupProfile.tg_chat_id))).where(*conditions)
+        )
+        or 0
+    )
+
+    async def fetch(db: AsyncSession, offset: int, limit: int) -> List[Sequence[Any]]:
+        per_chat = profile_dedup_subquery(conditions)
+        stmt = (
+            select(GroupProfile)
+            .where(GroupProfile.id.in_(select(per_chat.c.id)))
+            .order_by(*order_by)
+            .offset(offset)
+            .limit(limit)
+        )
+        rows = (await db.scalars(stmt)).all()
+        return [_group_profile_row(profile) for profile in rows]
+
+    await _audit_export(
+        session,
+        user,
+        kind="group_profiles",
+        total=total,
+        filters={
+            "q": effective_q.strip() if effective_q and effective_q.strip() else None,
+            "account_id": account_id,
+            "kind": kind,
+            "country": country,
+            "language": language,
+            "country_source": country_source,
+            "min_members": min_members,
+            "public_only": public_only if public_only else None,
+            "speakable": speakable if speakable else None,
+        },
+    )
+    return _csv_response(
+        "group_profiles",
+        GROUP_PROFILE_HEADER,
+        total,
+        fetch,
+        truncated=total > MAX_EXPORT_ROWS,
+    )

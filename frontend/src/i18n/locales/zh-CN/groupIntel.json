@@ -4,7 +4,11 @@
   "actions": {
     "preciseSearch": "关键词找群",
     "syncToJoin": "同步到加群",
-    "syncToJoinTooltip": "按当前关键词筛出可发言群，把邀请链接 / @用户名 带到「加群」页"
+    "syncToJoinTooltip": "按当前关键词筛出可发言群，把邀请链接 / @用户名 带到「加群」页",
+    "exportCsvAllTooltip": "导出全部 {{count}} 个群档案（CSV，不受分页限制）",
+    "exportCsvFilteredTooltip": "导出当前筛选的 {{count}} 个群档案（CSV，不受分页限制）",
+    "exportCsvPendingTooltip": "按当前输入的筛选条件导出群档案（CSV，不受分页限制）",
+    "exportCsvEmptyTooltip": "当前没有可导出的群档案"
   },
   "profiles": {
     "cardTitle": "群档案",
@@ -18,6 +22,10 @@
     "emptyTitle": "还没有群档案",
     "emptyText": "点击右上角「关键词找群」开始检索公开讨论组",
     "syncEmptyWarning": "没有可同步的群：这些群既没采到邀请链接，也没有公开用户名",
+    "exportEmptyWarning": "当前筛选条件下没有可导出的群档案",
+    "exportTruncated": "导出超过 5 万行已截断，请缩小筛选范围",
+    "exportSuccess": "已导出 {{total}} 条群档案 → {{filename}}",
+    "exportAll": "全部",
     "unnamedGroup": "未命名群",
     "unsynced": "未同步",
     "columns": {

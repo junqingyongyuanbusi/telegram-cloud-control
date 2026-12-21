@@ -31,6 +31,9 @@ tgcc group-intel:jobs
 tgcc group-intel:watches:list
 tgcc group-intel:hits --page-size 20
 tgcc group-intel:reply-rules:list
+# 群档案 CSV 导出：不带筛选参数即全量导出，也可叠加关键词/类型/语言/可发言等条件
+tgcc group-intel:export-profiles -o ./group_profiles.csv
+tgcc group-intel:export-profiles -q "forex" --kind megagroup --lang en --speakable --min-members 500 -o ./forex_groups.csv
 tgcc group-intel:export-members --profile-id <id> -o ./members.csv
 tgcc group-intel:export-zip -o ./group_intel.zip
 ```

@@ -946,8 +946,30 @@ export interface MessageListQuery {
 
 export type MessageSearchResponse = Paged<MessageOut>;
 
+export interface GroupProfileListQuery {
+  q?: string;
+  account_id?: UUID;
+  kind?: string;
+  country?: string;
+  language?: string;
+  country_source?: string;
+  min_members?: number;
+  public_only?: boolean;
+  speakable?: boolean;
+  sort?: string;
+  order?: SortOrder;
+  page?: number;
+  page_size?: number;
+}
+
 /** 可导出的资源（服务端流式 CSV） */
-export type ExportResource = 'accounts' | 'dialogs' | 'messages' | 'tasks' | 'audit';
+export type ExportResource =
+  | 'accounts'
+  | 'dialogs'
+  | 'messages'
+  | 'tasks'
+  | 'audit'
+  | 'group-profiles';
 
 export interface ExportResult {
   blob: Blob;

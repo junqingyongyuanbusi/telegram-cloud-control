@@ -256,3 +256,106 @@ test("auth:login honors trailing --url and --key without falling back to default
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("export:group-profiles and group-intel:export-profiles support full, filtered, and stdout CSV exports", async () => {
+  const calls = [];
+  const origFetch = globalThis.fetch;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "tgcc-gp-export-"));
+  const fullOut = path.join(tmpDir, "all.csv");
+  const filteredOut = path.join(tmpDir, "filtered.csv");
+  const csvBody = "\ufeff群名,用户名,群ID\r\nGOLD PRO TRADER,Gold_Pro_Trader,1001\r\n";
+
+  try {
+    globalThis.fetch = async (url, init) => {
+      calls.push({ url: String(url), method: init?.method, headers: init?.headers });
+      return new Response(csvBody, {
+        status: 200,
+        headers: {
+          "content-type": "text/csv; charset=utf-8",
+          "content-disposition": 'attachment; filename="group_profiles_20261221T090000Z.csv"',
+          "x-export-total": "1",
+          "x-export-truncated": "false",
+        },
+      });
+    };
+
+    const runCli = async (args) => {
+      const captured = [];
+      const origWrite = process.stdout.write.bind(process.stdout);
+      process.stdout.write = (chunk) => {
+        captured.push(Buffer.isBuffer(chunk) ? chunk.toString("utf8") : String(chunk));
+        return true;
+      };
+      try {
+        const program = buildProgram();
+        await program.parseAsync(
+          normalizeArgv([
+            "node",
+            "tgcc",
+            "--url",
+            "https://tgcc.nexory.top",
+            "--key",
+            "tgcc_test_token_12345",
+            ...args,
+          ]),
+        );
+      } finally {
+        process.stdout.write = origWrite;
+      }
+      return captured.join("");
+    };
+
+    // 1. 全量导出（无筛选参数）
+    const out1 = await runCli(["--json", "export:group-profiles", "-o", fullOut]);
+    const meta1 = JSON.parse(out1);
+    assert.equal(calls[0].url, "https://tgcc.nexory.top/api/export/group-profiles.csv");
+    assert.equal(meta1.saved_to, fullOut);
+    assert.equal(meta1.headers["x-export-total"], "1");
+    assert.equal(fs.readFileSync(fullOut, "utf8"), csvBody);
+
+    // 2. 筛选导出（group-intel:export-profiles 携带完整条件）
+    await runCli([
+      "--json",
+      "group-intel:export-profiles",
+      "-q",
+      "forex",
+      "--kind",
+      "megagroup",
+      "--lang",
+      "en",
+      "--country",
+      "US",
+      "--min-members",
+      "500",
+      "--speakable",
+      "--public-only",
+      "--sort",
+      "member_count",
+      "--order",
+      "desc",
+      "-o",
+      filteredOut,
+    ]);
+    const filteredUrl = new URL(calls[1].url);
+    assert.equal(filteredUrl.pathname, "/api/export/group-profiles.csv");
+    assert.equal(filteredUrl.searchParams.get("q"), "forex");
+    assert.equal(filteredUrl.searchParams.get("kind"), "megagroup");
+    assert.equal(filteredUrl.searchParams.get("language"), "en");
+    assert.equal(filteredUrl.searchParams.get("country"), "US");
+    assert.equal(filteredUrl.searchParams.get("min_members"), "500");
+    assert.equal(filteredUrl.searchParams.get("speakable"), "true");
+    assert.equal(filteredUrl.searchParams.get("public_only"), "true");
+    assert.equal(filteredUrl.searchParams.get("sort"), "member_count");
+    assert.equal(filteredUrl.searchParams.get("order"), "desc");
+    assert.equal(fs.readFileSync(filteredOut, "utf8"), csvBody);
+
+    // 3. stdout 管道导出（-o -）直接输出 CSV 正文
+    const stdoutCsv = await runCli(["export:group-profiles", "--lang", "vi", "-o", "-"]);
+    assert.equal(stdoutCsv, csvBody);
+    const stdoutUrl = new URL(calls[2].url);
+    assert.equal(stdoutUrl.searchParams.get("language"), "vi");
+  } finally {
+    globalThis.fetch = origFetch;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

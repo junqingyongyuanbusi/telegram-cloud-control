@@ -109,6 +109,7 @@ import type {
   RelayTestResponse,
   ExportResource,
   ExportResult,
+  GroupProfileListQuery,
   UserCreate,
   UserOut,
   UserUpdate,
@@ -636,6 +637,7 @@ export const exportApi = {
   messages: (query?: MessageListQuery) => exportApi.csv('messages', query),
   tasks: (query?: TaskListQuery) => exportApi.csv('tasks', query),
   audit: (query?: AuditListQuery) => exportApi.csv('audit', query),
+  groupProfiles: (query?: GroupProfileListQuery) => exportApi.csv('group-profiles', query),
 };
 
 // ---------------------------------------------------------------- 健康检查

@@ -4,7 +4,11 @@
   "actions": {
     "preciseSearch": "Search Groups",
     "syncToJoin": "Sync to Join",
-    "syncToJoinTooltip": "Filter speakable groups by current keyword and send their invite links / @usernames to the Join & Send page"
+    "syncToJoinTooltip": "Filter speakable groups by current keyword and send their invite links / @usernames to the Join & Send page",
+    "exportCsvAllTooltip": "Export all {{count}} group profiles to CSV (ignores pagination)",
+    "exportCsvFilteredTooltip": "Export {{count}} filtered group profiles to CSV (ignores pagination)",
+    "exportCsvPendingTooltip": "Export group profiles matching the entered filters to CSV",
+    "exportCsvEmptyTooltip": "No group profiles to export"
   },
   "profiles": {
     "cardTitle": "Group Profiles",
@@ -18,6 +22,10 @@
     "emptyTitle": "No group profiles yet",
     "emptyText": "Click Search Groups above to discover public discussion groups.",
     "syncEmptyWarning": "No groups to sync: none have an invite link or public username.",
+    "exportEmptyWarning": "No matching group profiles to export.",
+    "exportTruncated": "Export exceeded 50,000 rows and was truncated; narrow your filters.",
+    "exportSuccess": "Exported {{total}} group profiles → {{filename}}",
+    "exportAll": "all",
     "unnamedGroup": "Unnamed group",
     "unsynced": "Not synced",
     "columns": {

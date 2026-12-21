@@ -1074,36 +1074,30 @@ async def group_library(
     }
 
 
-@router.get("/profiles", response_model=GroupProfileListResponse, summary="群档案列表")
-async def list_profiles(
-    q: Optional[str] = Query(default=None, description="按群名/用户名模糊搜索"),
-    account_id: Optional[uuid.UUID] = Query(default=None),
-    kind: Optional[str] = Query(default=None, description="按群类型过滤，如 megagroup / group / chat / channel"),
-    country: Optional[str] = Query(default=None, description="按国家/地区代码过滤，如 TH / VN"),
-    language: Optional[str] = Query(default=None, description="按语言代码过滤，如 th / vi / en"),
-    country_source: Optional[str] = Query(
-        default=None, description="按国家来源过滤：target 检索目标回填 / inferred 文本推断"
-    ),
-    min_members: Optional[int] = Query(default=None, ge=0),
-    public_only: bool = Query(default=False, description="只看有公开用户名的群"),
-    speakable: bool = Query(
-        default=False,
-        description="只看能发言的讨论组/聊天室：排除频道、受限群与已禁言的群",
-    ),
-    page: int = Query(1, ge=1),
-    page_size: int = Query(20, ge=1, le=200),
-    sort: Optional[str] = Query(default=None),
-    order: Optional[str] = Query(default=None),
-    session: AsyncSession = Depends(get_session),
-    user: User = Depends(get_current_user),
-) -> GroupProfileListResponse:
-    ids = await visible_account_ids(session, user)
-    conditions = []
+def profile_filter_conditions(
+    ids: Optional[List[uuid.UUID]],
+    *,
+    q: Optional[str] = None,
+    account_id: Optional[uuid.UUID] = None,
+    kind: Optional[str] = None,
+    country: Optional[str] = None,
+    language: Optional[str] = None,
+    country_source: Optional[str] = None,
+    min_members: Optional[int] = None,
+    public_only: bool = False,
+    speakable: bool = False,
+) -> tuple[list[Any], list[Any]]:
+    """群档案筛选条件（列表接口与 CSV 导出共用，保证口径一致）。
+
+    返回 ``(conditions, facet_conditions)``：类型/国家/语言/来源筛选只收窄结果，
+    不参与分面统计，避免选中某一项后下拉只剩该项。
+    """
+    conditions: list[Any] = []
     if ids is not None:
         conditions.append(GroupProfile.account_id.in_(ids))
     if account_id is not None:
         conditions.append(GroupProfile.account_id == account_id)
-    if q:
+    if q and q.strip():
         term = q.strip()
         pattern = f"%{term}%"
         tsquery = func.websearch_to_tsquery("simple", term)
@@ -1136,17 +1130,73 @@ async def list_profiles(
             restricted_chats = restricted_chats.where(GroupProfile.account_id == account_id)
         conditions.append(GroupProfile.tg_chat_id.not_in(restricted_chats))
 
-    # 类型/国家/语言/来源筛选只收窄结果，不参与分面统计：
-    # 否则选中某一项之后下拉只剩该项，用户没法直接切换到其他值。
     facet_conditions = list(conditions)
-    if kind:
+    if kind and kind.strip():
         conditions.append(GroupProfile.kind == kind.strip().lower()[:16])
-    if country:
+    if country and country.strip():
         conditions.append(GroupProfile.country == country.strip().upper()[:8])
-    if language:
+    if language and language.strip():
         conditions.append(GroupProfile.language == language.strip().lower()[:8])
-    if country_source:
+    if country_source and country_source.strip():
         conditions.append(GroupProfile.country_source == country_source.strip().lower()[:16])
+    return conditions, facet_conditions
+
+
+def profile_dedup_subquery(conditions: list[Any]):
+    """按 tg_chat_id 去重的代表行子查询：优先保留最新校验与字段最完整的采集行。"""
+    return (
+        select(GroupProfile.id)
+        .where(*conditions)
+        .distinct(GroupProfile.tg_chat_id)
+        .order_by(
+            GroupProfile.tg_chat_id,
+            GroupProfile.last_verified_at.desc().nullslast(),
+            GroupProfile.member_count.is_(None),
+            GroupProfile.language.is_(None),
+            GroupProfile.invite_link.is_(None),
+            GroupProfile.collected_at.desc().nullslast(),
+            GroupProfile.id,
+        )
+        .subquery()
+    )
+
+
+@router.get("/profiles", response_model=GroupProfileListResponse, summary="群档案列表")
+async def list_profiles(
+    q: Optional[str] = Query(default=None, description="按群名/用户名模糊搜索"),
+    account_id: Optional[uuid.UUID] = Query(default=None),
+    kind: Optional[str] = Query(default=None, description="按群类型过滤，如 megagroup / group / chat / channel"),
+    country: Optional[str] = Query(default=None, description="按国家/地区代码过滤，如 TH / VN"),
+    language: Optional[str] = Query(default=None, description="按语言代码过滤，如 th / vi / en"),
+    country_source: Optional[str] = Query(
+        default=None, description="按国家来源过滤：target 检索目标回填 / inferred 文本推断"
+    ),
+    min_members: Optional[int] = Query(default=None, ge=0),
+    public_only: bool = Query(default=False, description="只看有公开用户名的群"),
+    speakable: bool = Query(
+        default=False,
+        description="只看能发言的讨论组/聊天室：排除频道、受限群与已禁言的群",
+    ),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=200),
+    sort: Optional[str] = Query(default=None),
+    order: Optional[str] = Query(default=None),
+    session: AsyncSession = Depends(get_session),
+    user: User = Depends(get_current_user),
+) -> GroupProfileListResponse:
+    ids = await visible_account_ids(session, user)
+    conditions, facet_conditions = profile_filter_conditions(
+        ids,
+        q=q,
+        account_id=account_id,
+        kind=kind,
+        country=country,
+        language=language,
+        country_source=country_source,
+        min_members=min_members,
+        public_only=public_only,
+        speakable=speakable,
+    )
 
     async def _facet(column: Any) -> list[dict[str, Any]]:
         count_expr = func.count(func.distinct(GroupProfile.tg_chat_id))
@@ -1172,21 +1222,7 @@ async def list_profiles(
     )
     # 唯一键是 (account_id, tg_chat_id)：同一个群被多个号各采一次或发送回写后会有多行。
     # 列表按群去重：优先展示最新校验状态，同校验时间优先保留人数/语言/邀请链接更完整的采集行。
-    per_chat = (
-        select(GroupProfile.id)
-        .where(*conditions)
-        .distinct(GroupProfile.tg_chat_id)
-        .order_by(
-            GroupProfile.tg_chat_id,
-            GroupProfile.last_verified_at.desc().nullslast(),
-            GroupProfile.member_count.is_(None),
-            GroupProfile.language.is_(None),
-            GroupProfile.invite_link.is_(None),
-            GroupProfile.collected_at.desc().nullslast(),
-            GroupProfile.id,
-        )
-        .subquery()
-    )
+    per_chat = profile_dedup_subquery(conditions)
     rows = list(
         (
             await session.scalars(

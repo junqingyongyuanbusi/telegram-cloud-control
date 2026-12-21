@@ -18,6 +18,9 @@ tgcc export:tasks --param only_failed=true -o ./failed_tasks.csv
 tgcc export:messages -q "关键词" -o ./messages.csv
 tgcc export:dialogs -o ./dialogs.csv
 tgcc export:audit -o ./audit.csv
+# 群档案全量或按条件导出 CSV（等价于 tgcc group-intel:export-profiles）
+tgcc export:group-profiles -o ./group_profiles.csv
+tgcc export:group-profiles -q "forex" --kind megagroup --lang en --speakable -o ./forex_groups.csv
 ```
 
 ## 审计、通知、员工与分配
