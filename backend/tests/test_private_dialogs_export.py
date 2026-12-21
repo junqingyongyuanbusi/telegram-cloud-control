@@ -327,10 +327,13 @@ class PrivateDialogsExportTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_preview_returns_counts_and_unsynced_ids(self) -> None:
         admin = types.SimpleNamespace(id=uuid.uuid4(), username="admin", role=UserRole.admin)
+        synced_id = uuid.uuid4()
         unsynced_id = uuid.uuid4()
         session = _FakeSession(
+            # dialog_count, with_username_count, bot_dialog_count, message_count(via synced_id), unsynced_count
             scalar_values=[5, 3, 1, 42, 2],
-            scalars_pages=[[unsynced_id]],
+            # synced_dialog_ids, unsynced_user_dialog_ids
+            scalars_pages=[[synced_id], [unsynced_id]],
         )
         with patch.object(exports_mod, "visible_account_ids", AsyncMock(return_value=None)):
             res = await preview_private_dialogs_export(
@@ -384,9 +387,18 @@ class PrivateDialogsExportTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(parsed[1][12], "7")
         self.assertEqual(mock_audit.await_args.kwargs["target_id"], "private_dialogs:contacts_csv")
 
-        # 2. messages_csv
-        req_session_m = _FakeSession(scalar_values=[MAX_EXPORT_ROWS + 5])
-        stream_session_m = _FakeSession(execute_pages=[[(msg, dialog, acc, None)]])
+        # 2. messages_csv（走 synced_dialog_ids 索引直查路径，不 JOIN dialogs）
+        req_session_m = _FakeSession(
+            scalar_values=[MAX_EXPORT_ROWS + 5],
+            scalars_pages=[[dialog.id]],
+        )
+        stream_session_m = _FakeSession(
+            execute_pages=[
+                [(dialog, acc, None)],
+                [(dialog.id, 1)],
+            ],
+            scalars_pages=[[msg]],
+        )
         with (
             patch.object(exports_mod, "visible_account_ids", AsyncMock(return_value=None)),
             patch.object(exports_mod, "SessionFactory", return_value=stream_session_m),
@@ -421,11 +433,20 @@ class PrivateDialogsExportTests(unittest.IsolatedAsyncioTestCase):
         m_b = _make_message(dialog_id=d_b.id, body="Msg via B")
 
         session = _FakeSession(
-            scalar_values=[3, 2],
+            scalar_values=[3],
             execute_pages=[
+                # 1. dialog_rows（含 0 消息会话）
                 [(d_a, acc_a, None), (d_b, acc_b, None), (d_empty, acc_a, None)],
+                # 2. counts_by_dialog（所有匹配会话）
                 [(d_a.id, 1), (d_b.id, 1)],
-                [(m_a, d_a, acc_a, None), (m_b, d_b, acc_b, None)],
+                # 3. _iter_private_messages_for_dialogs: meta_rows
+                [(d_a, acc_a, None), (d_b, acc_b, None)],
+                # 4. _iter_private_messages_for_dialogs: counts
+                [(d_a.id, 1), (d_b.id, 1)],
+            ],
+            scalars_pages=[
+                # 5. _iter_private_messages_for_dialogs: messages（乱序到达，验证按会话顺序稳定排序）
+                [m_b, m_a],
             ],
         )
         with (
@@ -504,7 +525,11 @@ class PrivateDialogsExportTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_asgi_routes_and_cli_schema_discovery(self) -> None:
         admin = types.SimpleNamespace(id=uuid.uuid4(), username="admin", role=UserRole.admin)
-        preview_session = _FakeSession(scalar_values=[2, 1, 0, 15, 0], scalars_pages=[[]])
+        synced_id = uuid.uuid4()
+        preview_session = _FakeSession(
+            scalar_values=[2, 1, 0, 15, 0],
+            scalars_pages=[[synced_id], []],
+        )
 
         async def _override_session():
             yield preview_session

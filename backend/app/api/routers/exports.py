@@ -1048,6 +1048,183 @@ def _private_message_time_conditions(
     return conds
 
 
+#: 每次 IN 查询的会话 ID 批大小：显式用 dialogs.id 列表驱动 ix_messages_dialog_id 索引，
+#: 避免 messages 表百万行级（绝大部分是群消息）时规划器对 JOIN dialogs 误选全表扫描。
+_DIALOG_ID_CHUNK = 200
+
+
+async def _count_messages_for_dialogs(
+    session: AsyncSession,
+    dialog_ids: Sequence[uuid.UUID],
+    msg_time_conds: Sequence[Any],
+) -> int:
+    """按已命中的私信 dialog_ids 分批计数消息，强制走 ix_messages_dialog_id 索引。"""
+    if not dialog_ids:
+        return 0
+    total = 0
+    for i in range(0, len(dialog_ids), _DIALOG_ID_CHUNK):
+        chunk = dialog_ids[i : i + _DIALOG_ID_CHUNK]
+        cnt = await session.scalar(
+            select(func.count(Message.id)).where(Message.dialog_id.in_(chunk), *msg_time_conds)
+        )
+        total += int(cnt or 0)
+    return total
+
+
+async def _counts_by_dialog_for_ids(
+    session: AsyncSession,
+    dialog_ids: Sequence[uuid.UUID],
+    msg_time_conds: Sequence[Any],
+) -> dict[uuid.UUID, int]:
+    """按 dialog_id 聚合消息数（分批走 ix_messages_dialog_id 索引）。"""
+    counts: dict[uuid.UUID, int] = {}
+    for i in range(0, len(dialog_ids), _DIALOG_ID_CHUNK):
+        chunk = dialog_ids[i : i + _DIALOG_ID_CHUNK]
+        rows = (
+            await session.execute(
+                select(Message.dialog_id, func.count(Message.id))
+                .where(Message.dialog_id.in_(chunk), *msg_time_conds)
+                .group_by(Message.dialog_id)
+            )
+        ).all()
+        for did, cnt in rows:
+            counts[did] = int(cnt or 0)
+    return counts
+
+
+async def _iter_private_messages_for_dialogs(
+    db: AsyncSession,
+    ordered_dialog_ids: Sequence[uuid.UUID],
+    msg_time_conds: Sequence[Any],
+    *,
+    max_rows: int = MAX_EXPORT_ROWS,
+):
+    """按会话既定顺序逐批产出 (Message, Dialog, TgAccount, Bot)。
+
+    所有 messages 查询均以小批 dialog_id IN (...) 直接命中 ix_messages_dialog_id，
+    绝不与 dialogs 做大表 JOIN，避免在千万级群消息库上退化为全表扫描。
+    """
+    time_expr = _message_effective_time_expr()
+    msg_order = [
+        time_expr.asc(),
+        Message.tg_message_id.asc().nulls_last(),
+        Message.id.asc(),
+    ]
+    emitted = 0
+
+    for i in range(0, len(ordered_dialog_ids), _DIALOG_ID_CHUNK):
+        if emitted >= max_rows:
+            return
+        chunk_ids = list(ordered_dialog_ids[i : i + _DIALOG_ID_CHUNK])
+        meta_rows = (
+            await db.execute(
+                select(Dialog, TgAccount, Bot)
+                .options(*_PRIVATE_EXPORT_LOAD_OPTIONS)
+                .outerjoin(TgAccount, TgAccount.id == Dialog.account_id)
+                .outerjoin(Bot, Bot.id == Dialog.bot_id)
+                .where(Dialog.id.in_(chunk_ids))
+            )
+        ).all()
+        meta_by_id = {dialog.id: (dialog, acc, bot) for dialog, acc, bot in meta_rows}
+        counts = await _counts_by_dialog_for_ids(db, chunk_ids, msg_time_conds)
+
+        # 按预估消息量把小会话合批、大会话单独分页拉取，既减少往返又防止单批内存过大
+        mini_batch: list[uuid.UUID] = []
+        mini_est = 0
+
+        async def _emit_mini_batch(batch_ids: list[uuid.UUID]) -> None:
+            nonlocal emitted
+            if not batch_ids or emitted >= max_rows:
+                return
+            rank = {did: idx for idx, did in enumerate(batch_ids)}
+            if len(batch_ids) == 1 and counts.get(batch_ids[0], 0) > EXPORT_BATCH:
+                did = batch_ids[0]
+                meta = meta_by_id.get(did)
+                if meta is None:
+                    return
+                offset = 0
+                while emitted < max_rows:
+                    limit = min(EXPORT_BATCH, max_rows - emitted)
+                    msgs = list(
+                        (
+                            await db.scalars(
+                                select(Message)
+                                .where(Message.dialog_id == did, *msg_time_conds)
+                                .order_by(*msg_order)
+                                .offset(offset)
+                                .limit(limit)
+                            )
+                        ).all()
+                    )
+                    if not msgs:
+                        break
+                    dialog_obj, acc_obj, bot_obj = meta
+                    for msg in msgs:
+                        yield_item = (msg, dialog_obj, acc_obj, bot_obj)
+                        batch_out.append(yield_item)
+                        emitted += 1
+                    if len(msgs) < limit:
+                        break
+                    offset += len(msgs)
+                return
+
+            limit = max_rows - emitted
+            msgs = list(
+                (
+                    await db.scalars(
+                        select(Message)
+                        .where(Message.dialog_id.in_(batch_ids), *msg_time_conds)
+                        .order_by(*msg_order)
+                        .limit(limit)
+                    )
+                ).all()
+            )
+            # Python sort 稳定：先按会话顺序归组，同会话内保持 SQL 的时间正序
+            msgs.sort(key=lambda m: rank.get(m.dialog_id, 0))
+            for msg in msgs:
+                if emitted >= max_rows:
+                    break
+                meta = meta_by_id.get(msg.dialog_id)
+                if meta is None:
+                    continue
+                dialog_obj, acc_obj, bot_obj = meta
+                batch_out.append((msg, dialog_obj, acc_obj, bot_obj))
+                emitted += 1
+
+        for did in chunk_ids:
+            est = counts.get(did, 0)
+            if est <= 0 or did not in meta_by_id:
+                continue
+            if est > EXPORT_BATCH:
+                if mini_batch:
+                    batch_out: list[tuple[Message, Dialog, Optional[TgAccount], Optional[Bot]]] = []
+                    await _emit_mini_batch(mini_batch)
+                    if batch_out:
+                        yield batch_out
+                    mini_batch = []
+                    mini_est = 0
+                batch_out = []
+                await _emit_mini_batch([did])
+                if batch_out:
+                    yield batch_out
+                continue
+            if mini_batch and mini_est + est > EXPORT_BATCH:
+                batch_out = []
+                await _emit_mini_batch(mini_batch)
+                if batch_out:
+                    yield batch_out
+                mini_batch = []
+                mini_est = 0
+            mini_batch.append(did)
+            mini_est += est
+
+        if mini_batch and emitted < max_rows:
+            batch_out = []
+            await _emit_mini_batch(mini_batch)
+            if batch_out:
+                yield batch_out
+
+
 async def _resolve_private_dialog_filter(
     session: AsyncSession,
     user: User,
@@ -1135,17 +1312,15 @@ async def preview_private_dialogs_export(
         )
         or 0
     )
-    message_count = int(
-        await session.scalar(
-            select(func.count(Message.id))
-            .select_from(Message)
-            .join(Dialog, Dialog.id == Message.dialog_id)
-            .where(*conditions, *msg_time_conds)
-        )
-        or 0
-    )
 
-    no_messages_exists = ~select(Message.id).where(Message.dialog_id == Dialog.id).exists()
+    # 先通过 Index Only Scan 挑出确有消息的私信 dialog_id，再分批走 ix_messages_dialog_id 计数
+    has_messages_exists = select(Message.id).where(Message.dialog_id == Dialog.id).exists()
+    synced_dialog_ids = list(
+        (await session.scalars(select(Dialog.id).where(*conditions, has_messages_exists))).all()
+    )
+    message_count = await _count_messages_for_dialogs(session, synced_dialog_ids, msg_time_conds)
+
+    no_messages_exists = ~has_messages_exists
     unsynced_conditions = [
         *conditions,
         Dialog.channel == DialogChannel.user_account,
@@ -1244,14 +1419,7 @@ async def export_private_dialogs(
             if not rows:
                 return []
             page_dialog_ids = [dialog.id for dialog, _acc, _bot in rows]
-            count_rows = (
-                await db.execute(
-                    select(Message.dialog_id, func.count(Message.id))
-                    .where(Message.dialog_id.in_(page_dialog_ids), *msg_time_conds)
-                    .group_by(Message.dialog_id)
-                )
-            ).all()
-            counts_by_dialog = {did: int(cnt or 0) for did, cnt in count_rows}
+            counts_by_dialog = await _counts_by_dialog_for_ids(db, page_dialog_ids, msg_time_conds)
             return [
                 _private_contact_row(dialog, account, bot, counts_by_dialog.get(dialog.id, 0))
                 for dialog, account, bot in rows
@@ -1272,42 +1440,20 @@ async def export_private_dialogs(
             truncated=total > MAX_EXPORT_ROWS,
         )
 
-    time_expr = _message_effective_time_expr()
-    message_order_by = [
-        *dialog_order_by,
-        time_expr.asc(),
-        Message.tg_message_id.asc().nulls_last(),
-        Message.id.asc(),
-    ]
+    has_messages_exists = select(Message.id).where(Message.dialog_id == Dialog.id).exists()
 
     if payload.mode == "messages_csv":
-        total = int(
-            await session.scalar(
-                select(func.count(Message.id))
-                .select_from(Message)
-                .join(Dialog, Dialog.id == Message.dialog_id)
-                .where(*conditions, *msg_time_conds)
-            )
-            or 0
+        synced_dialog_ids = list(
+            (
+                await session.scalars(
+                    select(Dialog.id)
+                    .where(*conditions, has_messages_exists)
+                    .order_by(*dialog_order_by)
+                )
+            ).all()
         )
-
-        async def fetch_messages(db: AsyncSession, offset: int, limit: int) -> List[Sequence[Any]]:
-            stmt = (
-                select(Message, Dialog, TgAccount, Bot)
-                .options(*_PRIVATE_EXPORT_LOAD_OPTIONS)
-                .join(Dialog, Dialog.id == Message.dialog_id)
-                .outerjoin(TgAccount, TgAccount.id == Dialog.account_id)
-                .outerjoin(Bot, Bot.id == Dialog.bot_id)
-                .where(*conditions, *msg_time_conds)
-                .order_by(*message_order_by)
-                .offset(offset)
-                .limit(limit)
-            )
-            rows = (await db.execute(stmt)).all()
-            return [
-                _private_message_row(message, dialog, account, bot)
-                for message, dialog, account, bot in rows
-            ]
+        total = await _count_messages_for_dialogs(session, synced_dialog_ids, msg_time_conds)
+        truncated = total > MAX_EXPORT_ROWS
 
         await _audit_export(
             session,
@@ -1316,26 +1462,47 @@ async def export_private_dialogs(
             total=total,
             filters=audit_filters,
         )
-        return _csv_response(
-            "private_messages",
-            PRIVATE_MESSAGE_HEADER,
-            total,
-            fetch_messages,
-            truncated=total > MAX_EXPORT_ROWS,
+
+        async def stream_messages_csv():
+            yield "\ufeff".encode("utf-8")
+            buffer = io.StringIO()
+            writer = csv.writer(buffer, lineterminator="\r\n")
+            writer.writerow(list(PRIVATE_MESSAGE_HEADER))
+            yield buffer.getvalue().encode("utf-8")
+            buffer.seek(0)
+            buffer.truncate(0)
+            if not synced_dialog_ids:
+                return
+            try:
+                async with SessionFactory() as db:
+                    async for batch in _iter_private_messages_for_dialogs(
+                        db, synced_dialog_ids, msg_time_conds, max_rows=MAX_EXPORT_ROWS
+                    ):
+                        for message, dialog, account, bot in batch:
+                            writer.writerow(
+                                [_cell(v) for v in _private_message_row(message, dialog, account, bot)]
+                            )
+                        yield buffer.getvalue().encode("utf-8")
+                        buffer.seek(0)
+                        buffer.truncate(0)
+            except Exception:  # noqa: BLE001
+                logger.warning("导出私信记录 CSV 中途失败", exc_info=True)
+
+        filename = _filename("private_messages")
+        return StreamingResponse(
+            stream_messages_csv(),
+            media_type="text/csv; charset=utf-8",
+            headers={
+                "Content-Disposition": f'attachment; filename="{filename}"',
+                "X-Export-Total": str(total),
+                "X-Export-Truncated": "true" if truncated else "false",
+                "Access-Control-Expose-Headers": "Content-Disposition, X-Export-Total, X-Export-Truncated",
+                "Cache-Control": "no-store",
+            },
         )
 
     # mode == "messages_zip": 对象总表 contacts.csv + 每会话独立 CSV + manifest.json
     dialog_total = int(await session.scalar(select(func.count(Dialog.id)).where(*conditions)) or 0)
-    message_total = int(
-        await session.scalar(
-            select(func.count(Message.id))
-            .select_from(Message)
-            .join(Dialog, Dialog.id == Message.dialog_id)
-            .where(*conditions, *msg_time_conds)
-        )
-        or 0
-    )
-
     dialog_rows = (
         await session.execute(
             select(Dialog, TgAccount, Bot)
@@ -1349,19 +1516,15 @@ async def export_private_dialogs(
     ).all()
 
     matched_dialog_ids = [dialog.id for dialog, _acc, _bot in dialog_rows]
-    counts_by_dialog: dict[uuid.UUID, int] = {}
-    if matched_dialog_ids:
-        for i in range(0, len(matched_dialog_ids), EXPORT_BATCH):
-            chunk_ids = matched_dialog_ids[i : i + EXPORT_BATCH]
-            chunk_counts = (
-                await session.execute(
-                    select(Message.dialog_id, func.count(Message.id))
-                    .where(Message.dialog_id.in_(chunk_ids), *msg_time_conds)
-                    .group_by(Message.dialog_id)
-                )
-            ).all()
-            for did, cnt in chunk_counts:
-                counts_by_dialog[did] = int(cnt or 0)
+    counts_by_dialog = await _counts_by_dialog_for_ids(session, matched_dialog_ids, msg_time_conds)
+    synced_ordered_ids = [did for did in matched_dialog_ids if counts_by_dialog.get(did, 0) > 0]
+    if dialog_total > MAX_EXPORT_ROWS:
+        all_synced_ids = list(
+            (await session.scalars(select(Dialog.id).where(*conditions, has_messages_exists))).all()
+        )
+        message_total = await _count_messages_for_dialogs(session, all_synced_ids, msg_time_conds)
+    else:
+        message_total = sum(counts_by_dialog.values())
 
     zip_buf = io.BytesIO()
     chat_files: list[str] = []
@@ -1380,7 +1543,7 @@ async def export_private_dialogs(
             contact_csv_rows.append(_private_contact_row(dialog, account, bot, msg_cnt))
         bundle.writestr("contacts.csv", _write_csv_bytes(PRIVATE_CONTACT_HEADER, contact_csv_rows))
 
-        # 按会话分段流式拉取消息并直接落入对应 chats/<peer>_<chat_id>_<short_id>.csv
+        # 仅针对确有消息的私信会话，按既定会话顺序分批走 ix_messages_dialog_id 索引导出
         current_dialog_id: Optional[uuid.UUID] = None
         current_chat_path = ""
         current_rows: list[list[Any]] = []
@@ -1394,23 +1557,9 @@ async def export_private_dialogs(
             current_chat_path = ""
             current_rows = []
 
-        offset = 0
-        while exported_messages < MAX_EXPORT_ROWS and matched_dialog_ids:
-            batch_limit = min(EXPORT_BATCH, MAX_EXPORT_ROWS - exported_messages)
-            stmt = (
-                select(Message, Dialog, TgAccount, Bot)
-                .options(*_PRIVATE_EXPORT_LOAD_OPTIONS)
-                .join(Dialog, Dialog.id == Message.dialog_id)
-                .outerjoin(TgAccount, TgAccount.id == Dialog.account_id)
-                .outerjoin(Bot, Bot.id == Dialog.bot_id)
-                .where(*conditions, *msg_time_conds)
-                .order_by(*message_order_by)
-                .offset(offset)
-                .limit(batch_limit)
-            )
-            batch = (await session.execute(stmt)).all()
-            if not batch:
-                break
+        async for batch in _iter_private_messages_for_dialogs(
+            session, synced_ordered_ids, msg_time_conds, max_rows=MAX_EXPORT_ROWS
+        ):
             for message, dialog, account, bot in batch:
                 if dialog.id != current_dialog_id:
                     _flush_current_chat()
@@ -1422,9 +1571,6 @@ async def export_private_dialogs(
                     current_chat_path = f"chats/{peer_slug}_{dialog.tg_chat_id}_{str(dialog.id)[:8]}.csv"
                 current_rows.append(_private_message_row(message, dialog, account, bot))
                 exported_messages += 1
-            if len(batch) < batch_limit:
-                break
-            offset += len(batch)
         _flush_current_chat()
 
         truncated = message_total > MAX_EXPORT_ROWS or dialog_total > MAX_EXPORT_ROWS
