@@ -359,3 +359,158 @@ test("export:group-profiles and group-intel:export-profiles support full, filter
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("export:private-chats, dialogs:export-private, and dialogs:sync-batch support preview, CSV/ZIP POST export, and batch sync", async () => {
+  const calls = [];
+  const origFetch = globalThis.fetch;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "tgcc-private-export-"));
+  const contactsOut = path.join(tmpDir, "contacts.csv");
+  const zipOut = path.join(tmpDir, "chats.zip");
+  const csvBody = "\ufeff对方@username,对方TG ID,系统账号ID\r\n@alice_fx,555666777,acc-1\r\n";
+
+  try {
+    globalThis.fetch = async (url, init) => {
+      const parsedBody = init?.body ? JSON.parse(String(init.body)) : undefined;
+      calls.push({ url: String(url), method: init?.method, body: parsedBody });
+      if (String(url).endsWith("/api/export/private-dialogs/preview")) {
+        return new Response(
+          JSON.stringify({
+            dialog_count: 2,
+            with_username_count: 1,
+            message_count: 18,
+            unsynced_user_dialog_count: 1,
+            unsynced_user_dialog_ids: ["d-2"],
+            bot_dialog_count: 0,
+            truncated: false,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (String(url).endsWith("/api/dialogs/sync/batch")) {
+        return new Response(
+          JSON.stringify({ ok: true, queued: 2, skipped_bot: 0, skipped_other: 0, task_ids: ["t1", "t2"], message: "ok" }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (parsedBody?.mode === "messages_zip") {
+        return new Response(Buffer.from("PK-FAKE-ZIP"), {
+          status: 200,
+          headers: {
+            "content-type": "application/zip",
+            "content-disposition": 'attachment; filename="private_chats_20261221T093000Z.zip"',
+            "x-export-total": "18",
+            "x-export-truncated": "false",
+          },
+        });
+      }
+      return new Response(csvBody, {
+        status: 200,
+        headers: {
+          "content-type": "text/csv; charset=utf-8",
+          "content-disposition": 'attachment; filename="private_contacts_20261221T093000Z.csv"',
+          "x-export-total": "2",
+          "x-export-truncated": "false",
+        },
+      });
+    };
+
+    const runCli = async (args) => {
+      const captured = [];
+      const origWrite = process.stdout.write.bind(process.stdout);
+      process.stdout.write = (chunk) => {
+        captured.push(Buffer.isBuffer(chunk) ? chunk.toString("utf8") : String(chunk));
+        return true;
+      };
+      try {
+        const program = buildProgram();
+        await program.parseAsync(
+          normalizeArgv([
+            "node",
+            "tgcc",
+            "--url",
+            "https://tgcc.nexory.top",
+            "--key",
+            "tgcc_test_token_12345",
+            ...args,
+          ]),
+        );
+      } finally {
+        process.stdout.write = origWrite;
+      }
+      return captured.join("");
+    };
+
+    // 1. 预览统计
+    const previewRaw = await runCli([
+      "--json",
+      "export:private-chats",
+      "--preview",
+      "--dialog-ids",
+      "d-1,d-2",
+      "--only-with-username",
+    ]);
+    const previewJson = JSON.parse(previewRaw);
+    assert.equal(calls[0].method, "POST");
+    assert.equal(calls[0].url, "https://tgcc.nexory.top/api/export/private-dialogs/preview");
+    assert.deepEqual(calls[0].body, { dialog_ids: ["d-1", "d-2"], only_with_username: true });
+    assert.equal(previewJson.dialog_count, 2);
+
+    // 2. 对象清单 CSV 导出
+    const contactsMeta = JSON.parse(
+      await runCli([
+        "--json",
+        "export:private-chats",
+        "--mode",
+        "contacts",
+        "--dialog-ids",
+        "d-1,d-2",
+        "-o",
+        contactsOut,
+      ]),
+    );
+    assert.equal(calls[1].method, "POST");
+    assert.equal(calls[1].url, "https://tgcc.nexory.top/api/export/private-dialogs");
+    assert.equal(calls[1].body.mode, "contacts_csv");
+    assert.deepEqual(calls[1].body.dialog_ids, ["d-1", "d-2"]);
+    assert.equal(contactsMeta.saved_to, contactsOut);
+    assert.equal(fs.readFileSync(contactsOut, "utf8"), csvBody);
+
+    // 3. dialogs:export-private ZIP 导出（带时间范围）
+    const zipMeta = JSON.parse(
+      await runCli([
+        "--json",
+        "dialogs:export-private",
+        "--mode",
+        "zip",
+        "--from",
+        "2026-12-01T00:00:00Z",
+        "--to",
+        "2026-12-21T00:00:00Z",
+        "-o",
+        zipOut,
+      ]),
+    );
+    assert.equal(calls[2].body.mode, "messages_zip");
+    assert.equal(calls[2].body.from, "2026-12-01T00:00:00Z");
+    assert.equal(calls[2].body.to, "2026-12-21T00:00:00Z");
+    assert.equal(zipMeta.saved_to, zipOut);
+    assert.equal(fs.readFileSync(zipOut, "utf8"), "PK-FAKE-ZIP");
+
+    // 4. 批量同步历史
+    const syncRes = JSON.parse(
+      await runCli(["--json", "dialogs:sync-batch", "--dialog-ids", "d-1,d-2", "--limit", "80"]),
+    );
+    assert.equal(calls[3].url, "https://tgcc.nexory.top/api/dialogs/sync/batch");
+    assert.deepEqual(calls[3].body, { dialog_ids: ["d-1", "d-2"], limit: 80 });
+    assert.equal(syncRes.queued, 2);
+
+    // 5. 非法导出模式返回 USAGE 错误
+    await assert.rejects(
+      () => runCli(["export:private-chats", "--mode", "invalid_mode"]),
+      (err) => err instanceof CliError && err.code === ExitCode.USAGE,
+    );
+  } finally {
+    globalThis.fetch = origFetch;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

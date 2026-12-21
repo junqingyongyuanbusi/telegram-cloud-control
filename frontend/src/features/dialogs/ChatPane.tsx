@@ -7,6 +7,7 @@ import { Alert, Button, Input, Space, Tooltip, Typography } from 'antd';
 import {
   CheckOutlined,
   CloudSyncOutlined,
+  DownloadOutlined,
   InfoCircleOutlined,
   RobotOutlined,
   SearchOutlined,
@@ -17,17 +18,18 @@ import { DetailDrawer, CopyableText, EmptyState, SoftTag, StatusBadge } from '..
 import { api } from '../../api/client';
 import { resolveEnumLabel } from '../../i18n';
 import { formatTime } from '../../utils/format';
-import type { AccountOut } from '../../api/types';
+import type { AccountOut, DialogOut } from '../../api/types';
 import type { ChatRoomState } from './useChatRoom';
 import { MessageList } from './MessageList';
 
 interface ChatPaneProps {
   room: ChatRoomState;
+  onExportPrivate?: (dialog: DialogOut) => void;
 }
 
 const { Text } = Typography;
 
-export function ChatPane({ room }: ChatPaneProps) {
+export function ChatPane({ room, onExportPrivate }: ChatPaneProps) {
   const { t } = useTranslation(['dialogs', 'shell', 'enums']);
   const dialog = room.dialog;
   const [infoOpen, setInfoOpen] = useState(false);
@@ -164,6 +166,17 @@ export function ChatPane({ room }: ChatPaneProps) {
               {t('dialogs:chat.syncHistory')}
             </Button>
           </Tooltip>
+          {dialog.kind === 'private' && onExportPrivate ? (
+            <Tooltip title={t('dialogs:chat.exportPrivateTooltip')}>
+              <Button
+                size="small"
+                icon={<DownloadOutlined />}
+                onClick={() => onExportPrivate(dialog)}
+              >
+                {t('dialogs:chat.exportPrivate')}
+              </Button>
+            </Tooltip>
+          ) : null}
           <Button size="small" icon={<InfoCircleOutlined />} onClick={() => setInfoOpen(true)}>
             {t('dialogs:chat.dialogInfo')}
           </Button>

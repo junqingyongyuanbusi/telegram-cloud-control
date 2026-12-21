@@ -153,25 +153,51 @@ export class TgccClient {
 
   async download(
     apiPath: string,
-    opts: { query?: Record<string, unknown>; outFile?: string; auth?: boolean; timeoutMs?: number } = {},
+    opts: {
+      method?: "GET" | "POST";
+      query?: Record<string, unknown>;
+      body?: unknown;
+      outFile?: string;
+      auth?: boolean;
+      timeoutMs?: number;
+      dryRun?: boolean;
+    } = {},
   ): Promise<DownloadResult> {
+    const method = (opts.method || "GET").toUpperCase();
     const url = this.buildUrl(apiPath, opts.query);
-    const headers = this.buildHeaders(opts.auth !== false, false);
+    if (opts.dryRun) {
+      return {
+        filename: opts.outFile || "download.bin",
+        content_type: "application/octet-stream",
+        bytes: 0,
+        headers: {},
+        ...(opts.outFile ? { saved_to: opts.outFile } : {}),
+        ...({ dry_run: true, method, url, body: opts.body } as Record<string, unknown>),
+      };
+    }
+
+    const hasJson = opts.body !== undefined;
+    const headers = this.buildHeaders(opts.auth !== false, hasJson);
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), opts.timeoutMs ?? Math.max(this.timeoutMs, 120_000));
 
     if (this.verbose) {
-      process.stderr.write(`[tgcc] GET (download) ${url}\n`);
+      process.stderr.write(`[tgcc] ${method} (download) ${url}\n`);
     }
 
     try {
-      const res = await fetch(url, { method: "GET", headers, signal: controller.signal });
+      const res = await fetch(url, {
+        method,
+        headers,
+        body: hasJson ? JSON.stringify(opts.body) : undefined,
+        signal: controller.signal,
+      });
       const contentType = res.headers.get("content-type") || "application/octet-stream";
       if (!res.ok) {
         const errPayload = contentType.includes("application/json")
           ? await res.json().catch(() => null)
           : await res.text();
-        throw this.toCliError(res.status, errPayload, "GET", url);
+        throw this.toCliError(res.status, errPayload, method, url);
       }
       const buf = Buffer.from(await res.arrayBuffer());
       const disposition = res.headers.get("content-disposition") || "";

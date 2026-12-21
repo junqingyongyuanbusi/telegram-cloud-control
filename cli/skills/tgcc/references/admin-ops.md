@@ -21,6 +21,12 @@ tgcc export:audit -o ./audit.csv
 # 群档案全量或按条件导出 CSV（等价于 tgcc group-intel:export-profiles）
 tgcc export:group-profiles -o ./group_profiles.csv
 tgcc export:group-profiles -q "forex" --kind megagroup --lang en --speakable -o ./forex_groups.csv
+# 私信记录 / 对方 @username + 账号 ID 导出（等价于 tgcc dialogs:export-private）
+tgcc export:private-chats --preview
+tgcc export:private-chats --mode contacts -o ./private_contacts.csv
+tgcc export:private-chats --mode messages --dialog-ids "<id1>,<id2>" --from 2026-12-01T00:00:00Z -o ./private_messages.csv
+tgcc export:private-chats --mode zip --only-with-username -o ./private_chats.zip
+tgcc dialogs:sync-batch --dialog-ids "<id1>,<id2>" --limit 100
 ```
 
 ## 审计、通知、员工与分配

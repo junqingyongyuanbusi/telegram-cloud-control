@@ -343,21 +343,35 @@ export function uploadWithProgress<T>(
 }
 
 /**
- * 二进制下载（导出 CSV）：
- * 后端回 text/csv + Content-Disposition，这里把 Blob 与文件名一起交给页面，
- * 由页面决定是否直接触发下载（有的场景要先生成预览）。
+ * 二进制下载（导出 CSV / ZIP）：
+ * 后端回 text/csv 或 application/zip + Content-Disposition，这里把 Blob 与文件名一起交给页面，
+ * 由页面决定是否直接触发下载（有的场景要先生成预览）。支持 GET 与 POST JSON body。
  */
 export async function downloadFile(
   path: string,
   query?: Record<string, QueryValue>,
   options: RequestOptions = {},
 ): Promise<ExportResult> {
-  const { timeoutMs = 120_000, silent, signal } = options;
+  const { method = 'GET', body, timeoutMs = 120_000, silent, signal, authRedirect = true } = options;
   const url = `${path}${buildQuery(query)}`;
 
   let response: Response;
   try {
-    response = await fetchWithTimeout(url, { method: 'GET', headers: buildHeaders(undefined) }, timeoutMs, signal);
+    response = await fetchWithTimeout(
+      url,
+      {
+        method,
+        headers: buildHeaders(body, 'application/json, text/csv, application/zip, application/octet-stream, */*'),
+        body:
+          body === undefined
+            ? undefined
+            : typeof FormData !== 'undefined' && body instanceof FormData
+              ? (body as FormData)
+              : JSON.stringify(body),
+      },
+      timeoutMs,
+      signal,
+    );
   } catch (err) {
     if ((err as Error)?.name === 'AbortError' && signal?.aborted) {
       throw new ApiError(0, i18n.t('api:exportCancelled'), path);
@@ -372,7 +386,12 @@ export async function downloadFile(
     const detail = extractDetail(payload);
     const message = detail || i18n.t('api:exportFailed', { status: response.status });
     const error = new ApiError(response.status, message, path, detail, payload);
-    if (!silent) notifyError(message);
+    if (response.status === 401 && authRedirect) {
+      setToken(null);
+      emitUnauthorized();
+    } else if (!silent) {
+      notifyError(message);
+    }
     throw error;
   }
 

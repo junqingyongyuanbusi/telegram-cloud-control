@@ -17,6 +17,7 @@ import { useDialogList } from '../features/dialogs/useDialogList';
 import { useChatRoom } from '../features/dialogs/useChatRoom';
 import { DialogListPane } from '../features/dialogs/DialogListPane';
 import { ChatPane } from '../features/dialogs/ChatPane';
+import { PrivateExportModal } from '../features/dialogs/PrivateExportModal';
 import {
   IM_LIST_DEFAULT,
   IM_LIST_MAX,
@@ -32,6 +33,10 @@ export default function Dialogs() {
   const { isNarrow } = useBreakpoint();
 
   const [activeDialog, setActiveDialog] = useState<DialogOut | null>(null);
+  const [selectMode, setSelectMode] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [exportModalOpen, setExportModalOpen] = useState(false);
+  const [exportSingleDialog, setExportSingleDialog] = useState<DialogOut | null>(null);
   const [listWidth, setListWidth] = useLocalStorage<number>(IM_LIST_WIDTH_KEY, IM_LIST_DEFAULT);
   const [dragging, setDragging] = useState(false);
   const activeIdRef = useRef<string | null>(null);
@@ -53,8 +58,51 @@ export default function Dialogs() {
     activeIdRef.current = activeDialog?.id ?? null;
   }, [activeDialog]);
 
+  // 切离「私信」或筛选条件变化时自动退出/清空勾选，避免误导隐藏会话
+  useEffect(() => {
+    if (list.filters.kind !== 'private') {
+      setSelectMode(false);
+    }
+    setSelectedIds([]);
+  }, [
+    list.filters.kind,
+    list.filters.channel,
+    list.filters.account_id,
+    list.filters.bot_id,
+    list.filters.only_unread,
+    list.filters.keyword,
+  ]);
+
   const openDialog = (dialog: DialogOut) => {
     setActiveDialog({ ...dialog });
+  };
+
+  const toggleSelectMode = () => {
+    setSelectMode((prev) => {
+      if (prev) setSelectedIds([]);
+      return !prev;
+    });
+  };
+
+  const toggleSelectId = (id: string) => {
+    setSelectedIds((prev) => (prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]));
+  };
+
+  const selectAllLoaded = () => {
+    const loadedPrivate = list.items.filter((item) => item.kind === 'private').map((item) => item.id);
+    setSelectedIds((prev) => Array.from(new Set([...prev, ...loadedPrivate])));
+  };
+
+  const clearSelection = () => setSelectedIds([]);
+
+  const openListExport = () => {
+    setExportSingleDialog(null);
+    setExportModalOpen(true);
+  };
+
+  const openSingleExport = (dialog: DialogOut) => {
+    setExportSingleDialog(dialog);
+    setExportModalOpen(true);
   };
 
   // ---------- 双栏拖宽 ----------
@@ -120,6 +168,13 @@ export default function Dialogs() {
             label: bot.bot_username ? `@${bot.bot_username}` : bot.name,
           }))}
           wsStatus={room.wsStatus}
+          selectMode={selectMode}
+          selectedIds={selectedIds}
+          onToggleSelectMode={toggleSelectMode}
+          onToggleSelectId={toggleSelectId}
+          onSelectAllLoaded={selectAllLoaded}
+          onClearSelection={clearSelection}
+          onOpenExport={openListExport}
         />
 
         <div
@@ -130,8 +185,18 @@ export default function Dialogs() {
           aria-label={t('resizeHandleAria')}
         />
 
-        <ChatPane room={room} />
+        <ChatPane room={room} onExportPrivate={openSingleExport} />
       </div>
+
+      <PrivateExportModal
+        open={exportModalOpen}
+        onClose={() => setExportModalOpen(false)}
+        singleDialog={exportSingleDialog}
+        selectedIds={selectedIds}
+        filters={list.filters}
+        sortOrder={list.sortOrder}
+        filteredTotal={list.total}
+      />
     </div>
   );
 }

@@ -90,6 +90,7 @@ ACTION_LABELS = {
     "proxy.update": "修改代理",
     "proxy.delete": "删除代理",
     "dialog.sync": "同步会话",
+    "dialog.sync_batch": "批量同步会话历史",
     "message.send_request": "发起发送",
     "message.send": "确认发送",
     "message.receive": "接收到消息",

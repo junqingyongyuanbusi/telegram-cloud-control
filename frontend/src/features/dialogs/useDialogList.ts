@@ -103,9 +103,22 @@ export function useDialogList(): DialogListState {
     setFiltersState((prev) => ({ ...prev, ...patch }));
   }, []);
 
-  const resetFilters = useCallback(() => setFiltersState(EMPTY_DIALOG_FILTERS), []);
+  const resetFilters = useCallback(
+    () =>
+      setFiltersState((prev) => ({
+        ...EMPTY_DIALOG_FILTERS,
+        kind: prev.kind,
+      })),
+    [],
+  );
 
-  const activeCount = Object.values(filters).filter((value) => {
+  // 「类型（全部/私信/群聊）」已提到顶部快捷切换条，不再计入折叠筛选角标
+  const activeCount = [
+    filters.channel,
+    filters.account_id,
+    filters.bot_id,
+    filters.only_unread,
+  ].filter((value) => {
     if (value === '' || value === null || value === undefined || value === false) return false;
     return true;
   }).length;

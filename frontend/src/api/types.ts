@@ -980,6 +980,46 @@ export interface ExportResult {
   truncated: boolean;
 }
 
+export type PrivateDialogExportMode = 'contacts_csv' | 'messages_csv' | 'messages_zip';
+
+export interface PrivateDialogExportFilter {
+  dialog_ids?: UUID[];
+  channel?: DialogChannel | null;
+  account_id?: UUID | null;
+  bot_id?: UUID | null;
+  keyword?: string;
+  q?: string;
+  only_unread?: boolean;
+  only_with_username?: boolean;
+  from?: ISODateTime | null;
+  to?: ISODateTime | null;
+}
+
+export interface PrivateDialogExportRequest extends PrivateDialogExportFilter {
+  mode: PrivateDialogExportMode;
+  sort?: string;
+  order?: SortOrder;
+}
+
+export interface PrivateDialogExportPreview {
+  dialog_count: number;
+  with_username_count: number;
+  message_count: number;
+  unsynced_user_dialog_count: number;
+  unsynced_user_dialog_ids: UUID[];
+  bot_dialog_count: number;
+  truncated: boolean;
+}
+
+export interface BatchSyncDialogsResponse {
+  ok: boolean;
+  queued: number;
+  skipped_bot: number;
+  skipped_other: number;
+  task_ids: UUID[];
+  message: string;
+}
+
 // ---------------------------------------------------------------- 任务批量重试
 
 /** POST /api/tasks/bulk/retry：队列运维动作（不是批量发送），最多 200 条，逐条给结果 */

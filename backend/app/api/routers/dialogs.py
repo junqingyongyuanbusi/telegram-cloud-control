@@ -30,6 +30,7 @@ from app.api.deps import (
 )
 from app.api.routers import (
     build_order_by,
+    dedupe,
     dialog_out,
     enum_value,
     message_out,
@@ -56,6 +57,8 @@ from app.models import (
     User,
 )
 from app.schemas import (
+    BatchSyncDialogsRequest,
+    BatchSyncDialogsResponse,
     DialogListResponse,
     DialogOut,
     DraftOut,
@@ -325,6 +328,83 @@ async def inbox(
         "total": len(rows),
         "unread_total": sum(int(row.unread_count or 0) for row in rows),
     }
+
+
+@router.post("/sync/batch", response_model=BatchSyncDialogsResponse, summary="批量排队拉取多个会话的历史消息")
+async def batch_sync_messages(
+    payload: BatchSyncDialogsRequest,
+    session: AsyncSession = Depends(get_session),
+    user: User = Depends(get_current_user),
+) -> BatchSyncDialogsResponse:
+    """为选中的用户号会话批量入队 sync_messages 任务；Bot 会话自动跳过，越权会话直接 403。"""
+    wanted = dedupe(payload.dialog_ids)
+    dialogs = list(
+        (await session.scalars(select(Dialog).where(Dialog.id.in_(wanted)))).all()
+    )
+    by_id = {dialog.id: dialog for dialog in dialogs}
+
+    ids = await visible_account_ids(session, user)
+    allowed_set = set(ids) if ids is not None else None
+    if allowed_set is not None:
+        for dialog in dialogs:
+            if enum_value(dialog.channel) != DialogChannel.bot.value and (
+                dialog.account_id is None or dialog.account_id not in allowed_set
+            ):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="没有权限同步部分选中的会话",
+                )
+
+    task_ids: List[uuid.UUID] = []
+    skipped_bot = 0
+    skipped_other = 0
+    for dialog_id in wanted:
+        dialog = by_id.get(dialog_id)
+        if dialog is None:
+            skipped_other += 1
+            continue
+        if enum_value(dialog.channel) != DialogChannel.user_account.value or dialog.account_id is None:
+            skipped_bot += 1
+            continue
+        task = await enqueue_task(
+            session,
+            type=TaskType.sync_messages,
+            account_id=dialog.account_id,
+            dialog_id=dialog.id,
+            payload={"dialog_id": str(dialog.id), "limit": payload.limit},
+            created_by=user.id,
+            priority=60,
+        )
+        task_ids.append(task.id)
+
+    await write_audit(
+        session,
+        action="dialog.sync_batch",
+        user_id=user.id,
+        target_type="dialog_batch",
+        target_id=str(len(task_ids)),
+        detail={
+            "queued": len(task_ids),
+            "skipped_bot": skipped_bot,
+            "skipped_other": skipped_other,
+            "limit": payload.limit,
+            "dialog_ids": [str(item) for item in wanted[:20]],
+        },
+    )
+    await session.commit()
+    parts = [f"已为 {len(task_ids)} 个会话排队拉取最近 {payload.limit} 条消息"]
+    if skipped_bot:
+        parts.append(f"跳过 {skipped_bot} 个不支持拉取历史的 Bot 会话")
+    if skipped_other:
+        parts.append(f"忽略 {skipped_other} 个不存在的会话")
+    return BatchSyncDialogsResponse(
+        ok=True,
+        queued=len(task_ids),
+        skipped_bot=skipped_bot,
+        skipped_other=skipped_other,
+        task_ids=task_ids,
+        message="；".join(parts),
+    )
 
 
 @router.get("/{dialog_id}", response_model=DialogOut, summary="会话详情")

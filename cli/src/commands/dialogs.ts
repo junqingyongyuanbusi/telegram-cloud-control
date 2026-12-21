@@ -1,5 +1,7 @@
 import { Command } from "commander";
-import { compactObj, createClient, emit, parseJsonInput, parseNumber } from "../utils.js";
+import { CliError, ExitCode } from "../client.js";
+import { collect, compactObj, createClient, emit, parseCsv, parseJsonInput, parseNumber } from "../utils.js";
+import { addPrivateDialogExportOptions, runPrivateDialogExportAction } from "./export.js";
 
 export function registerDialogCommands(program: Command): void {
   const dialogs = program.command("dialogs").description("会话、客服收件箱与 AI 草稿");
@@ -93,6 +95,37 @@ export function registerDialogCommands(program: Command): void {
         cmd,
       );
     });
+
+  dialogs
+    .command("sync-batch")
+    .description("批量排队拉取多个会话的历史消息（POST /api/dialogs/sync/batch）")
+    .option("--dialog-ids <ids>", "会话 ID 列表（逗号分隔，可重复传入）", collect, [])
+    .option("--limit <n>", "每个会话拉取最近 N 条（1-500）", "100")
+    .action(async (opts, cmd) => {
+      const { client, globals } = createClient(cmd);
+      const dialogIds = parseCsv(opts.dialogIds);
+      if (!dialogIds?.length) {
+        throw new CliError("请通过 --dialog-ids 提供至少一个会话 ID", ExitCode.USAGE);
+      }
+      emit(
+        await client.request("POST", "/api/dialogs/sync/batch", {
+          body: compactObj({
+            dialog_ids: dialogIds,
+            limit: parseNumber(opts.limit),
+          }),
+          dryRun: globals.dryRun,
+        }),
+        cmd,
+      );
+    });
+
+  addPrivateDialogExportOptions(
+    dialogs
+      .command("export-private")
+      .description(
+        "导出私信记录或对象清单（等价于 export:private-chats，POST /api/export/private-dialogs）",
+      ),
+  ).action(runPrivateDialogExportAction);
 
   dialogs
     .command("drafts <dialogId>")

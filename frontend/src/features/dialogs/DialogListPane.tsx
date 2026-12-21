@@ -3,8 +3,10 @@
  * 滚动到底自动加载下一页；每条含渠道色条、未读角标、最后消息预览。
  */
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Button, Input, Popover, Select, Switch, Tooltip } from 'antd';
+import { Button, Checkbox, Input, Popover, Segmented, Select, Switch, Tooltip } from 'antd';
 import {
+  CheckSquareOutlined,
+  DownloadOutlined,
   FilterOutlined,
   ReloadOutlined,
   SortAscendingOutlined,
@@ -14,7 +16,7 @@ import { useTranslation } from 'react-i18next';
 import { EmptyState, ErrorState, RelativeTime, SoftTag } from '../../components';
 import { useDebouncedValue } from '../../hooks/useDebouncedValue';
 import { previewText } from '../../utils/format';
-import { getDialogChannelOptions, getDialogKindOptions } from '../../constants';
+import { getDialogChannelOptions } from '../../constants';
 import { resolveEnumLabel } from '../../i18n';
 import type { DialogChannel, DialogKind, DialogOut, WsStatus } from '../../api/types';
 import type { DialogListFilters } from './useDialogList';
@@ -43,6 +45,14 @@ interface DialogListPaneProps {
   accountOptions: SelectOptionLike[];
   botOptions: SelectOptionLike[];
   wsStatus: WsStatus;
+  /** 私信批量选择导出 */
+  selectMode: boolean;
+  selectedIds: string[];
+  onToggleSelectMode: () => void;
+  onToggleSelectId: (id: string) => void;
+  onSelectAllLoaded: () => void;
+  onClearSelection: () => void;
+  onOpenExport: () => void;
 }
 
 export function DialogListPane({
@@ -64,6 +74,13 @@ export function DialogListPane({
   accountOptions,
   botOptions,
   wsStatus,
+  selectMode,
+  selectedIds,
+  onToggleSelectMode,
+  onToggleSelectId,
+  onSelectAllLoaded,
+  onClearSelection,
+  onOpenExport,
 }: DialogListPaneProps) {
   const { t, i18n } = useTranslation(['dialogs', 'common', 'shell', 'enums']);
   const [keywordInput, setKeywordInput] = useState(filters.keyword);
@@ -72,7 +89,20 @@ export function DialogListPane({
   const sentinelRef = useRef<HTMLDivElement | null>(null);
 
   const channelOptions = useMemo(() => getDialogChannelOptions(), [i18n.language]);
-  const kindOptions = useMemo(() => getDialogKindOptions(), [i18n.language]);
+  const isPrivateTab = filters.kind === 'private';
+  const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds]);
+  const loadedPrivateIds = useMemo(
+    () => items.filter((item) => item.kind === 'private').map((item) => item.id),
+    [items],
+  );
+  const loadedSelectedCount = useMemo(
+    () => loadedPrivateIds.filter((id) => selectedSet.has(id)).length,
+    [loadedPrivateIds, selectedSet],
+  );
+  const allLoadedSelected =
+    loadedPrivateIds.length > 0 && loadedSelectedCount === loadedPrivateIds.length;
+  const someLoadedSelected =
+    loadedSelectedCount > 0 && loadedSelectedCount < loadedPrivateIds.length;
 
   // 关键词防抖后才会触发查询（避免每敲一个字就请求一次）
   useEffect(() => {
@@ -106,14 +136,6 @@ export function DialogListPane({
         value={filters.channel || undefined}
         onChange={(value) => onFiltersChange({ channel: (value as DialogChannel) ?? '' })}
         options={channelOptions}
-      />
-      <Select
-        allowClear
-        size="small"
-        placeholder={t('dialogs:list.filterKind')}
-        value={filters.kind || undefined}
-        onChange={(value) => onFiltersChange({ kind: (value as DialogKind) ?? '' })}
-        options={kindOptions}
       />
       <Select
         allowClear
@@ -158,6 +180,17 @@ export function DialogListPane({
   return (
     <div className="im-list-pane">
       <div className="im-list-toolbar">
+        <Segmented<DialogKind | ''>
+          size="small"
+          block
+          value={filters.kind}
+          onChange={(value) => onFiltersChange({ kind: value })}
+          options={[
+            { value: '', label: t('dialogs:list.kindAll') },
+            { value: 'private', label: t('dialogs:list.kindPrivate') },
+            { value: 'group', label: t('dialogs:list.kindGroup') },
+          ]}
+        />
         <Input
           allowClear
           size="small"
@@ -189,10 +222,59 @@ export function DialogListPane({
               {sortOrder === 'desc' ? t('dialogs:list.sortNewest') : t('dialogs:list.sortOldest')}
             </Button>
           </Tooltip>
+          {isPrivateTab ? (
+            <>
+              <Button
+                size="small"
+                type={selectMode ? 'primary' : 'default'}
+                ghost={selectMode}
+                icon={<CheckSquareOutlined />}
+                onClick={onToggleSelectMode}
+              >
+                {selectMode ? t('dialogs:list.exitSelectMode') : t('dialogs:list.selectMode')}
+              </Button>
+              <Tooltip title={t('dialogs:list.exportTooltip')}>
+                <Button
+                  size="small"
+                  icon={<DownloadOutlined />}
+                  onClick={onOpenExport}
+                >
+                  {selectedIds.length > 0
+                    ? t('dialogs:list.exportSelected', { count: selectedIds.length })
+                    : t('dialogs:list.export')}
+                </Button>
+              </Tooltip>
+            </>
+          ) : null}
           <Tooltip title={t('common:refresh')}>
             <Button size="small" type="text" icon={<ReloadOutlined />} loading={loading} onClick={onReload} aria-label={t('common:refresh')} />
           </Tooltip>
         </div>
+        {isPrivateTab && selectMode ? (
+          <div className="im-batch-bar">
+            <div className="im-batch-bar-left">
+              <Checkbox
+                checked={allLoadedSelected}
+                indeterminate={someLoadedSelected}
+                disabled={loadedPrivateIds.length === 0}
+                onChange={() => {
+                  if (allLoadedSelected) onClearSelection();
+                  else onSelectAllLoaded();
+                }}
+              >
+                {t('dialogs:list.selectAllLoaded', { count: loadedPrivateIds.length })}
+              </Checkbox>
+            </div>
+            <div className="im-batch-bar-right">
+              <span>{t('dialogs:list.selectedCount', { count: selectedIds.length })}</span>
+              {selectedIds.length > 0 ? (
+                <Button size="small" type="link" style={{ padding: '0 4px' }} onClick={onClearSelection}>
+                  {t('dialogs:list.clearSelection')}
+                </Button>
+              ) : null}
+            </div>
+          </div>
+        ) : null}
         <div className="im-list-meta">
           <span>
             {t('dialogs:list.totalDialogs', { count: total })}
@@ -250,6 +332,12 @@ export function DialogListPane({
 
         {items.map((dialog) => {
           const isBot = dialog.channel === 'bot';
+          const selectable = isPrivateTab && selectMode && dialog.kind === 'private';
+          const checked = selectable && selectedSet.has(dialog.id);
+          const handleItemActivate = () => {
+            if (selectable) onToggleSelectId(dialog.id);
+            else onOpen(dialog);
+          };
           return (
             <div
               key={dialog.id}
@@ -257,20 +345,30 @@ export function DialogListPane({
                 'im-dialog-item',
                 dialog.id === activeId ? 'is-active' : '',
                 isBot ? 'is-bot' : '',
+                checked ? 'is-checked' : '',
               ]
                 .filter(Boolean)
                 .join(' ')}
               role="button"
               tabIndex={0}
-              onClick={() => onOpen(dialog)}
+              onClick={handleItemActivate}
               onKeyDown={(event) => {
                 if (event.key === 'Enter' || event.key === ' ') {
                   event.preventDefault();
-                  onOpen(dialog);
+                  handleItemActivate();
                 }
               }}
             >
-              <span className={['im-channel-dot', isBot ? 'is-bot' : ''].filter(Boolean).join(' ')} />
+              {selectable ? (
+                <Checkbox
+                  className="im-dialog-check"
+                  checked={checked}
+                  onClick={(event) => event.stopPropagation()}
+                  onChange={() => onToggleSelectId(dialog.id)}
+                />
+              ) : (
+                <span className={['im-channel-dot', isBot ? 'is-bot' : ''].filter(Boolean).join(' ')} />
+              )}
               <div className="im-dialog-main">
                 <div className="im-dialog-title-row">
                   <span className="im-dialog-title">

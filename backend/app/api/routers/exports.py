@@ -22,14 +22,17 @@ import csv
 import io
 import json
 import logging
+import re
 import uuid
+import zipfile
 from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable, List, Optional, Sequence
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.responses import StreamingResponse
-from sqlalchemy import func, or_, select
+from sqlalchemy import DateTime, case, cast, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import noload
 
 from app.api.deps import (
     assert_account_access,
@@ -38,10 +41,15 @@ from app.api.deps import (
     get_session,
     visible_account_ids,
 )
-from app.api.routers import build_order_by, ensure_utc, enum_value
+from app.api.routers import build_order_by, dedupe, ensure_utc, enum_value
 from app.api.routers.accounts import ACCOUNT_SORT_FIELDS
 from app.api.routers.audit import AUDIT_SORT_FIELDS
-from app.api.routers.dialogs import DIALOG_SORT_FIELDS, MESSAGE_SORT_FIELDS, dialog_conditions
+from app.api.routers.dialogs import (
+    DIALOG_SORT_FIELDS,
+    MESSAGE_SORT_FIELDS,
+    _keyword_condition,
+    dialog_conditions,
+)
 from app.api.routers.group_intel import (
     PROFILE_SORT,
     profile_dedup_subquery,
@@ -74,6 +82,12 @@ from app.models import (
     TgAccount,
     User,
 )
+from app.schemas import (
+    PrivateDialogExportFilter,
+    PrivateDialogExportPreviewResponse,
+    PrivateDialogExportRequest,
+)
+from app.services.account_label import account_label
 
 logger = logging.getLogger(__name__)
 
@@ -120,6 +134,29 @@ GROUP_PROFILE_SOURCE_LABELS = {
 
 # ---------------- 公共工具 ----------------
 
+_SAFE_TG_HANDLE_RE = re.compile(r"^@[A-Za-z0-9_]{3,64}$")
+
+
+class _SafeText(str):
+    """已校验安全的文本单元格（例如合法 Telegram @username），跳过 CSV 公式转义。"""
+
+
+def _tg_handle(raw: Optional[str]) -> str:
+    """规范化 Telegram 用户名输出为 @username；仅对合法字符集豁免公式转义。"""
+    cleaned = (raw or "").strip().lstrip("@")
+    if not cleaned:
+        return ""
+    handle = f"@{cleaned}"
+    if _SAFE_TG_HANDLE_RE.match(handle):
+        return _SafeText(handle)
+    return handle
+
+
+def _safe_filename_part(name: str, fallback: str) -> str:
+    cleaned = re.sub(r'[\\/:*?"<>|\s]+', "_", (name or "").strip())
+    return (cleaned or fallback)[:48]
+
+
 def _iso(value: Optional[datetime]) -> str:
     return value.isoformat() if value else ""
 
@@ -128,12 +165,14 @@ def _cell(value: Any) -> Any:
     """CSV 单元格。
 
     文本以 = + - @ 开头时 Excel 会当公式执行（CSV 注入），加一个前导单引号；
-    数字与 None 原样处理，避免把负数变成文本。
+    数字、None 与已校验的 Telegram @username 原样处理，避免破坏负数或污染 @username。
     """
     if value is None:
         return ""
     if isinstance(value, bool):
         return "是" if value else "否"
+    if isinstance(value, _SafeText):
+        return str(value)
     if isinstance(value, str):
         if value[:1] in ("=", "+", "-", "@", "\t", "\r"):
             return "'" + value
@@ -141,9 +180,9 @@ def _cell(value: Any) -> Any:
     return value
 
 
-def _filename(kind: str) -> str:
+def _filename(kind: str, ext: str = "csv") -> str:
     stamp = datetime.now(tz=timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    return f"{kind}_{stamp}.csv"
+    return f"{kind}_{stamp}.{ext}"
 
 
 def _csv_response(
@@ -779,4 +818,653 @@ async def export_group_profiles(
         total,
         fetch,
         truncated=total > MAX_EXPORT_ROWS,
+    )
+
+
+# ---------------- 私信（对象清单 / 私聊记录 CSV / 按会话分文件 ZIP） ----------------
+
+PRIVATE_CONTACT_HEADER = [
+    "对方@username",
+    "对方TG ID",
+    "对方昵称",
+    "归属通道",
+    "我方账号",
+    "我方账号备注",
+    "我方账号@username",
+    "我方账号TG ID",
+    "系统账号ID",
+    "我方Bot",
+    "我方Bot TG ID",
+    "系统Bot ID",
+    "已入库消息数",
+    "未读数",
+    "最近消息时间",
+    "最近消息预览",
+    "置顶",
+    "建档时间",
+    "会话ID",
+]
+
+PRIVATE_MESSAGE_HEADER = [
+    "消息时间",
+    "对方@username",
+    "对方TG ID",
+    "对方昵称",
+    "归属通道",
+    "我方账号",
+    "我方账号备注",
+    "我方账号@username",
+    "我方账号TG ID",
+    "系统账号ID",
+    "我方Bot",
+    "我方Bot TG ID",
+    "系统Bot ID",
+    "方向",
+    "状态",
+    "发送人",
+    "发送人TG ID",
+    "消息正文",
+    "有媒体",
+    "媒体类型",
+    "TG消息ID",
+    "回复消息ID",
+    "会话ID",
+    "消息ID",
+]
+
+
+def _has_username_condition():
+    return Dialog.username.is_not(None) & (func.length(func.trim(func.ltrim(Dialog.username, "@"))) > 0)
+
+
+def _message_effective_time_expr():
+    """SQL 层消息真实时间：优先 raw->>'date'（Telegram 原始发送时间），回落 created_at。"""
+    raw_date = Message.raw["date"].astext
+    parsed_raw = case(
+        (raw_date.op("~")(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}"), cast(raw_date, DateTime(timezone=True))),
+        else_=None,
+    )
+    return func.coalesce(parsed_raw, Message.created_at)
+
+
+_PRIVATE_EXPORT_LOAD_OPTIONS = (
+    noload(Dialog.account),
+    noload(Dialog.bot),
+    noload(TgAccount.group),
+    noload(TgAccount.proxy),
+)
+
+
+def _message_effective_time(message: Message) -> Optional[datetime]:
+    raw = message.raw if isinstance(message.raw, dict) else None
+    raw_date = raw.get("date") if raw else None
+    if isinstance(raw_date, str) and raw_date.strip():
+        try:
+            parsed = datetime.fromisoformat(raw_date.strip().replace("Z", "+00:00"))
+            return ensure_utc(parsed)
+        except ValueError:
+            pass
+    return message.created_at
+
+
+def _owner_columns(
+    dialog: Dialog, account: Optional[TgAccount], bot: Optional[Bot]
+) -> tuple[str, Any, str, Any, Optional[int], str, Any, Optional[int], str]:
+    channel_value = enum_value(dialog.channel)
+    channel_label = DIALOG_CHANNEL_LABELS.get(channel_value, channel_value)
+    if account is not None:
+        raw_label = account_label(account) or ""
+        acc_display: Any = _tg_handle(raw_label) if raw_label.startswith("@") else raw_label
+        acc_remark = account.remark or ""
+        acc_handle: Any = _tg_handle(account.username)
+        acc_tg_id = account.tg_user_id
+        acc_uuid = str(account.id)
+    else:
+        acc_display = ""
+        acc_remark = ""
+        acc_handle = ""
+        acc_tg_id = None
+        acc_uuid = str(dialog.account_id) if dialog.account_id else ""
+
+    if bot is not None:
+        bot_display: Any = _tg_handle(bot.bot_username) if bot.bot_username else (bot.name or "")
+        bot_tg_id = bot.bot_tg_id
+        bot_uuid = str(bot.id)
+    else:
+        bot_display = ""
+        bot_tg_id = None
+        bot_uuid = str(dialog.bot_id) if dialog.bot_id else ""
+
+    return (
+        channel_label,
+        acc_display,
+        acc_remark,
+        acc_handle,
+        acc_tg_id,
+        acc_uuid,
+        bot_display,
+        bot_tg_id,
+        bot_uuid,
+    )
+
+
+def _private_contact_row(
+    dialog: Dialog,
+    account: Optional[TgAccount],
+    bot: Optional[Bot],
+    message_count: int,
+) -> list[Any]:
+    peer_name = (dialog.title or dialog.peer_display or "").strip()
+    (
+        channel_label,
+        acc_display,
+        acc_remark,
+        acc_handle,
+        acc_tg_id,
+        acc_uuid,
+        bot_display,
+        bot_tg_id,
+        bot_uuid,
+    ) = _owner_columns(dialog, account, bot)
+    return [
+        _tg_handle(dialog.username),
+        dialog.tg_chat_id,
+        peer_name,
+        channel_label,
+        acc_display,
+        acc_remark,
+        acc_handle,
+        acc_tg_id,
+        acc_uuid,
+        bot_display,
+        bot_tg_id,
+        bot_uuid,
+        int(message_count),
+        dialog.unread_count,
+        _iso(dialog.last_message_at),
+        dialog.last_message_preview or "",
+        dialog.is_pinned,
+        _iso(dialog.created_at),
+        str(dialog.id),
+    ]
+
+
+def _private_message_row(
+    message: Message,
+    dialog: Dialog,
+    account: Optional[TgAccount],
+    bot: Optional[Bot],
+) -> list[Any]:
+    peer_name = (dialog.title or dialog.peer_display or "").strip()
+    (
+        channel_label,
+        acc_display,
+        acc_remark,
+        acc_handle,
+        acc_tg_id,
+        acc_uuid,
+        bot_display,
+        bot_tg_id,
+        bot_uuid,
+    ) = _owner_columns(dialog, account, bot)
+    return [
+        _iso(_message_effective_time(message)),
+        _tg_handle(dialog.username),
+        dialog.tg_chat_id,
+        peer_name,
+        channel_label,
+        acc_display,
+        acc_remark,
+        acc_handle,
+        acc_tg_id,
+        acc_uuid,
+        bot_display,
+        bot_tg_id,
+        bot_uuid,
+        DIRECTION_LABELS.get(enum_value(message.direction), enum_value(message.direction)),
+        MESSAGE_STATUS_LABELS.get(enum_value(message.status), enum_value(message.status)),
+        message.sender_name or "",
+        message.sender_tg_id,
+        message.body or "",
+        message.has_media,
+        message.media_type or "",
+        message.tg_message_id,
+        message.reply_to_tg_message_id,
+        str(dialog.id),
+        str(message.id),
+    ]
+
+
+def _private_message_time_conditions(
+    start: Optional[datetime], end: Optional[datetime]
+) -> list[Any]:
+    conds: list[Any] = []
+    if start is not None or end is not None:
+        time_expr = _message_effective_time_expr()
+        if start is not None:
+            conds.append(time_expr >= start)
+        if end is not None:
+            conds.append(time_expr <= end)
+    return conds
+
+
+async def _resolve_private_dialog_filter(
+    session: AsyncSession,
+    user: User,
+    payload: PrivateDialogExportFilter,
+) -> tuple[list[Any], Optional[datetime], Optional[datetime], Optional[List[uuid.UUID]]]:
+    start, end = ensure_utc(payload.from_), ensure_utc(payload.to)
+    if start is not None and end is not None and start > end:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="时间范围不合法：from 不能晚于 to",
+        )
+    if payload.account_id is not None:
+        await assert_account_access(session, user, payload.account_id)
+
+    ids = await visible_account_ids(session, user)
+    wanted: Optional[List[uuid.UUID]] = None
+    if payload.dialog_ids is not None:
+        wanted = dedupe(payload.dialog_ids)
+        if not wanted:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="请至少选择一个私信会话，或省略 dialog_ids 以按筛选条件导出",
+            )
+        if ids is not None:
+            allowed_set = set(ids)
+            check_rows = (
+                await session.execute(
+                    select(Dialog.id, Dialog.channel, Dialog.account_id).where(Dialog.id.in_(wanted))
+                )
+            ).all()
+            for _dialog_id, ch, acc_id in check_rows:
+                if enum_value(ch) != DialogChannel.bot.value and (acc_id is None or acc_id not in allowed_set):
+                    raise HTTPException(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        detail="没有权限导出部分选中的会话",
+                    )
+
+    conditions: list[Any] = [Dialog.kind == DialogKind.private, *dialog_conditions(ids)]
+    if wanted is not None:
+        conditions.append(Dialog.id.in_(wanted))
+    if payload.channel is not None:
+        conditions.append(Dialog.channel == payload.channel)
+    if payload.account_id is not None:
+        conditions.append(Dialog.account_id == payload.account_id)
+    if payload.bot_id is not None:
+        conditions.append(Dialog.bot_id == payload.bot_id)
+    if payload.only_unread:
+        conditions.append(Dialog.unread_count > 0)
+    if payload.only_with_username:
+        conditions.append(_has_username_condition())
+    for raw in (payload.q, payload.keyword):
+        kw = _keyword_condition(raw)
+        if kw is not None:
+            conditions.append(kw)
+
+    return conditions, start, end, wanted
+
+
+@router.post(
+    "/private-dialogs/preview",
+    response_model=PrivateDialogExportPreviewResponse,
+    summary="私信导出前实时统计（命中会话数 / 含 @username 数 / 消息数 / 未同步历史会话）",
+)
+async def preview_private_dialogs_export(
+    payload: PrivateDialogExportFilter,
+    session: AsyncSession = Depends(get_session),
+    user: User = Depends(get_current_user),
+) -> PrivateDialogExportPreviewResponse:
+    """导出弹窗实时预览本次导出的覆盖范围，并标出本地尚无历史消息的用户号私信。"""
+    conditions, start, end, _wanted = await _resolve_private_dialog_filter(session, user, payload)
+    msg_time_conds = _private_message_time_conditions(start, end)
+
+    dialog_count = int(
+        await session.scalar(select(func.count(Dialog.id)).where(*conditions)) or 0
+    )
+    with_username_count = int(
+        await session.scalar(
+            select(func.count(Dialog.id)).where(*conditions, _has_username_condition())
+        )
+        or 0
+    )
+    bot_dialog_count = int(
+        await session.scalar(
+            select(func.count(Dialog.id)).where(*conditions, Dialog.channel == DialogChannel.bot)
+        )
+        or 0
+    )
+    message_count = int(
+        await session.scalar(
+            select(func.count(Message.id))
+            .select_from(Message)
+            .join(Dialog, Dialog.id == Message.dialog_id)
+            .where(*conditions, *msg_time_conds)
+        )
+        or 0
+    )
+
+    no_messages_exists = ~select(Message.id).where(Message.dialog_id == Dialog.id).exists()
+    unsynced_conditions = [
+        *conditions,
+        Dialog.channel == DialogChannel.user_account,
+        Dialog.account_id.is_not(None),
+        no_messages_exists,
+    ]
+    unsynced_user_dialog_count = int(
+        await session.scalar(select(func.count(Dialog.id)).where(*unsynced_conditions)) or 0
+    )
+    unsynced_user_dialog_ids = list(
+        (
+            await session.scalars(
+                select(Dialog.id)
+                .where(*unsynced_conditions)
+                .order_by(Dialog.last_message_at.desc().nulls_last(), Dialog.id.desc())
+                .limit(200)
+            )
+        ).all()
+    )
+
+    return PrivateDialogExportPreviewResponse(
+        dialog_count=dialog_count,
+        with_username_count=with_username_count,
+        message_count=message_count,
+        unsynced_user_dialog_count=unsynced_user_dialog_count,
+        unsynced_user_dialog_ids=unsynced_user_dialog_ids,
+        bot_dialog_count=bot_dialog_count,
+        truncated=message_count > MAX_EXPORT_ROWS or dialog_count > MAX_EXPORT_ROWS,
+    )
+
+
+def _write_csv_bytes(header: Sequence[str], rows: Sequence[Sequence[Any]]) -> bytes:
+    buf = io.StringIO()
+    writer = csv.writer(buf, lineterminator="\r\n")
+    writer.writerow(list(header))
+    for row in rows:
+        writer.writerow([_cell(val) for val in row])
+    return ("\ufeff" + buf.getvalue()).encode("utf-8")
+
+
+@router.post(
+    "/private-dialogs",
+    summary="导出私信（对象清单 CSV / 私聊记录汇总 CSV / 按会话分文件 ZIP）",
+)
+async def export_private_dialogs(
+    payload: PrivateDialogExportRequest,
+    session: AsyncSession = Depends(get_session),
+    user: User = Depends(get_current_user),
+) -> StreamingResponse:
+    """导出「会话 → 私信」勾选或筛选后的对象清单与聊天记录。
+
+    - `mode=contacts_csv`：每会话一行，含对方 `@username`、对方 TG ID、我方账号/Bot 全套标识与消息统计；
+    - `mode=messages_csv`：逐条私聊记录汇总为单张 CSV，按会话与消息真实时间正序；
+    - `mode=messages_zip`：压缩包，含 `contacts.csv` + `chats/<对方>_<tg_chat_id>_<短ID>.csv` + `manifest.json`。
+    """
+    conditions, start, end, wanted = await _resolve_private_dialog_filter(session, user, payload)
+    msg_time_conds = _private_message_time_conditions(start, end)
+    dialog_order_by = build_order_by(
+        sort=payload.sort,
+        order=payload.order,
+        mapping=DIALOG_SORT_FIELDS,
+        default_field="last_message_at",
+        default_order="desc",
+        nulls_last=True,
+        tiebreaker=Dialog.id,
+    )
+
+    audit_filters = {
+        "mode": payload.mode,
+        "dialog_ids_count": len(wanted) if wanted is not None else None,
+        "channel": payload.channel,
+        "account_id": payload.account_id,
+        "bot_id": payload.bot_id,
+        "q": (payload.q or payload.keyword or "").strip() or None,
+        "only_unread": payload.only_unread if payload.only_unread else None,
+        "only_with_username": payload.only_with_username if payload.only_with_username else None,
+        "from": start.isoformat() if start else None,
+        "to": end.isoformat() if end else None,
+    }
+
+    if payload.mode == "contacts_csv":
+        total = int(await session.scalar(select(func.count(Dialog.id)).where(*conditions)) or 0)
+
+        async def fetch_contacts(db: AsyncSession, offset: int, limit: int) -> List[Sequence[Any]]:
+            stmt = (
+                select(Dialog, TgAccount, Bot)
+                .options(*_PRIVATE_EXPORT_LOAD_OPTIONS)
+                .outerjoin(TgAccount, TgAccount.id == Dialog.account_id)
+                .outerjoin(Bot, Bot.id == Dialog.bot_id)
+                .where(*conditions)
+                .order_by(*dialog_order_by)
+                .offset(offset)
+                .limit(limit)
+            )
+            rows = (await db.execute(stmt)).all()
+            if not rows:
+                return []
+            page_dialog_ids = [dialog.id for dialog, _acc, _bot in rows]
+            count_rows = (
+                await db.execute(
+                    select(Message.dialog_id, func.count(Message.id))
+                    .where(Message.dialog_id.in_(page_dialog_ids), *msg_time_conds)
+                    .group_by(Message.dialog_id)
+                )
+            ).all()
+            counts_by_dialog = {did: int(cnt or 0) for did, cnt in count_rows}
+            return [
+                _private_contact_row(dialog, account, bot, counts_by_dialog.get(dialog.id, 0))
+                for dialog, account, bot in rows
+            ]
+
+        await _audit_export(
+            session,
+            user,
+            kind="private_dialogs:contacts_csv",
+            total=total,
+            filters=audit_filters,
+        )
+        return _csv_response(
+            "private_contacts",
+            PRIVATE_CONTACT_HEADER,
+            total,
+            fetch_contacts,
+            truncated=total > MAX_EXPORT_ROWS,
+        )
+
+    time_expr = _message_effective_time_expr()
+    message_order_by = [
+        *dialog_order_by,
+        time_expr.asc(),
+        Message.tg_message_id.asc().nulls_last(),
+        Message.id.asc(),
+    ]
+
+    if payload.mode == "messages_csv":
+        total = int(
+            await session.scalar(
+                select(func.count(Message.id))
+                .select_from(Message)
+                .join(Dialog, Dialog.id == Message.dialog_id)
+                .where(*conditions, *msg_time_conds)
+            )
+            or 0
+        )
+
+        async def fetch_messages(db: AsyncSession, offset: int, limit: int) -> List[Sequence[Any]]:
+            stmt = (
+                select(Message, Dialog, TgAccount, Bot)
+                .options(*_PRIVATE_EXPORT_LOAD_OPTIONS)
+                .join(Dialog, Dialog.id == Message.dialog_id)
+                .outerjoin(TgAccount, TgAccount.id == Dialog.account_id)
+                .outerjoin(Bot, Bot.id == Dialog.bot_id)
+                .where(*conditions, *msg_time_conds)
+                .order_by(*message_order_by)
+                .offset(offset)
+                .limit(limit)
+            )
+            rows = (await db.execute(stmt)).all()
+            return [
+                _private_message_row(message, dialog, account, bot)
+                for message, dialog, account, bot in rows
+            ]
+
+        await _audit_export(
+            session,
+            user,
+            kind="private_dialogs:messages_csv",
+            total=total,
+            filters=audit_filters,
+        )
+        return _csv_response(
+            "private_messages",
+            PRIVATE_MESSAGE_HEADER,
+            total,
+            fetch_messages,
+            truncated=total > MAX_EXPORT_ROWS,
+        )
+
+    # mode == "messages_zip": 对象总表 contacts.csv + 每会话独立 CSV + manifest.json
+    dialog_total = int(await session.scalar(select(func.count(Dialog.id)).where(*conditions)) or 0)
+    message_total = int(
+        await session.scalar(
+            select(func.count(Message.id))
+            .select_from(Message)
+            .join(Dialog, Dialog.id == Message.dialog_id)
+            .where(*conditions, *msg_time_conds)
+        )
+        or 0
+    )
+
+    dialog_rows = (
+        await session.execute(
+            select(Dialog, TgAccount, Bot)
+            .options(*_PRIVATE_EXPORT_LOAD_OPTIONS)
+            .outerjoin(TgAccount, TgAccount.id == Dialog.account_id)
+            .outerjoin(Bot, Bot.id == Dialog.bot_id)
+            .where(*conditions)
+            .order_by(*dialog_order_by)
+            .limit(MAX_EXPORT_ROWS)
+        )
+    ).all()
+
+    matched_dialog_ids = [dialog.id for dialog, _acc, _bot in dialog_rows]
+    counts_by_dialog: dict[uuid.UUID, int] = {}
+    if matched_dialog_ids:
+        for i in range(0, len(matched_dialog_ids), EXPORT_BATCH):
+            chunk_ids = matched_dialog_ids[i : i + EXPORT_BATCH]
+            chunk_counts = (
+                await session.execute(
+                    select(Message.dialog_id, func.count(Message.id))
+                    .where(Message.dialog_id.in_(chunk_ids), *msg_time_conds)
+                    .group_by(Message.dialog_id)
+                )
+            ).all()
+            for did, cnt in chunk_counts:
+                counts_by_dialog[did] = int(cnt or 0)
+
+    zip_buf = io.BytesIO()
+    chat_files: list[str] = []
+    exported_messages = 0
+    with_username_count = 0
+    unsynced_dialog_count = 0
+
+    with zipfile.ZipFile(zip_buf, "w", zipfile.ZIP_DEFLATED) as bundle:
+        contact_csv_rows: list[list[Any]] = []
+        for dialog, account, bot in dialog_rows:
+            msg_cnt = counts_by_dialog.get(dialog.id, 0)
+            if (dialog.username or "").strip().lstrip("@"):
+                with_username_count += 1
+            if msg_cnt == 0:
+                unsynced_dialog_count += 1
+            contact_csv_rows.append(_private_contact_row(dialog, account, bot, msg_cnt))
+        bundle.writestr("contacts.csv", _write_csv_bytes(PRIVATE_CONTACT_HEADER, contact_csv_rows))
+
+        # 按会话分段流式拉取消息并直接落入对应 chats/<peer>_<chat_id>_<short_id>.csv
+        current_dialog_id: Optional[uuid.UUID] = None
+        current_chat_path = ""
+        current_rows: list[list[Any]] = []
+
+        def _flush_current_chat() -> None:
+            nonlocal current_dialog_id, current_chat_path, current_rows
+            if current_dialog_id is not None and current_rows:
+                bundle.writestr(current_chat_path, _write_csv_bytes(PRIVATE_MESSAGE_HEADER, current_rows))
+                chat_files.append(current_chat_path)
+            current_dialog_id = None
+            current_chat_path = ""
+            current_rows = []
+
+        offset = 0
+        while exported_messages < MAX_EXPORT_ROWS and matched_dialog_ids:
+            batch_limit = min(EXPORT_BATCH, MAX_EXPORT_ROWS - exported_messages)
+            stmt = (
+                select(Message, Dialog, TgAccount, Bot)
+                .options(*_PRIVATE_EXPORT_LOAD_OPTIONS)
+                .join(Dialog, Dialog.id == Message.dialog_id)
+                .outerjoin(TgAccount, TgAccount.id == Dialog.account_id)
+                .outerjoin(Bot, Bot.id == Dialog.bot_id)
+                .where(*conditions, *msg_time_conds)
+                .order_by(*message_order_by)
+                .offset(offset)
+                .limit(batch_limit)
+            )
+            batch = (await session.execute(stmt)).all()
+            if not batch:
+                break
+            for message, dialog, account, bot in batch:
+                if dialog.id != current_dialog_id:
+                    _flush_current_chat()
+                    current_dialog_id = dialog.id
+                    peer_slug = _safe_filename_part(
+                        (dialog.username or "").strip().lstrip("@") or dialog.title or dialog.peer_display,
+                        str(dialog.tg_chat_id),
+                    )
+                    current_chat_path = f"chats/{peer_slug}_{dialog.tg_chat_id}_{str(dialog.id)[:8]}.csv"
+                current_rows.append(_private_message_row(message, dialog, account, bot))
+                exported_messages += 1
+            if len(batch) < batch_limit:
+                break
+            offset += len(batch)
+        _flush_current_chat()
+
+        truncated = message_total > MAX_EXPORT_ROWS or dialog_total > MAX_EXPORT_ROWS
+        manifest = {
+            "exported_at": datetime.now(tz=timezone.utc).isoformat(),
+            "mode": payload.mode,
+            "dialog_count": dialog_total,
+            "exported_dialog_count": len(dialog_rows),
+            "with_username_count": with_username_count,
+            "message_count": message_total,
+            "exported_message_count": exported_messages,
+            "unsynced_dialog_count": unsynced_dialog_count,
+            "chat_files_count": len(chat_files),
+            "truncated": truncated,
+            "max_rows": MAX_EXPORT_ROWS,
+            "filters": {k: str(v) for k, v in audit_filters.items() if v is not None},
+            "files": ["contacts.csv", *chat_files],
+            "note": "由 wikifxtg云控「会话 → 私信」导出；CSV 均为 UTF-8 BOM，Excel 可直接打开",
+        }
+        bundle.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2).encode("utf-8"))
+
+    await _audit_export(
+        session,
+        user,
+        kind="private_dialogs:messages_zip",
+        total=message_total,
+        filters={**audit_filters, "dialog_count": dialog_total},
+    )
+
+    zip_buf.seek(0)
+    filename = _filename("private_chats", "zip")
+    truncated = message_total > MAX_EXPORT_ROWS or dialog_total > MAX_EXPORT_ROWS
+    return StreamingResponse(
+        zip_buf,
+        media_type="application/zip",
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "X-Export-Total": str(message_total),
+            "X-Export-Truncated": "true" if truncated else "false",
+            "Access-Control-Expose-Headers": "Content-Disposition, X-Export-Total, X-Export-Truncated",
+            "Cache-Control": "no-store",
+        },
     )

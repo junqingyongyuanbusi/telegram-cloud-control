@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime
-from typing import List, Optional
+from typing import List, Literal, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from app.models.enums import DialogChannel, DialogKind, MessageDirection, MessageStatus
 from app.schemas.common import ORMModel
@@ -118,3 +118,73 @@ class DraftOut(ORMModel):
     status: str = "pending"
     model: str = ""
     created_at: Optional[datetime] = None
+
+
+PrivateDialogExportMode = Literal["contacts_csv", "messages_csv", "messages_zip"]
+
+
+class PrivateDialogExportFilter(BaseModel):
+    """「会话 → 私信」导出与预览共用筛选条件。"""
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    dialog_ids: Optional[List[uuid.UUID]] = Field(
+        default=None,
+        max_length=2000,
+        description="明确勾选的私信会话 ID；为空时按以下筛选条件命中全部可见私信",
+    )
+    channel: Optional[DialogChannel] = None
+    account_id: Optional[uuid.UUID] = None
+    bot_id: Optional[uuid.UUID] = None
+    keyword: Optional[str] = None
+    q: Optional[str] = None
+    only_unread: bool = False
+    only_with_username: bool = False
+    from_: Optional[datetime] = Field(
+        default=None,
+        alias="from",
+        description="消息起始时间（ISO8601，闭区间，仅影响消息记录统计与导出）",
+    )
+    to: Optional[datetime] = Field(
+        default=None,
+        description="消息结束时间（ISO8601，闭区间，仅影响消息记录统计与导出）",
+    )
+
+
+class PrivateDialogExportRequest(PrivateDialogExportFilter):
+    """私信导出请求：对象清单 CSV / 私聊记录汇总 CSV / 按会话分文件 ZIP。"""
+
+    mode: PrivateDialogExportMode = Field(
+        default="messages_csv",
+        description="contacts_csv | messages_csv | messages_zip",
+    )
+    sort: Optional[str] = Field(default=None, description="会话排序字段，见 DIALOG_SORT_FIELDS")
+    order: Optional[str] = Field(default=None, description="asc | desc，默认 desc")
+
+
+class PrivateDialogExportPreviewResponse(BaseModel):
+    """私信导出前实时统计：命中的私信数、含 @username 数、已入库消息数、本地 0 消息的用户号私信。"""
+
+    dialog_count: int = 0
+    with_username_count: int = 0
+    message_count: int = 0
+    unsynced_user_dialog_count: int = 0
+    unsynced_user_dialog_ids: List[uuid.UUID] = Field(default_factory=list)
+    bot_dialog_count: int = 0
+    truncated: bool = False
+
+
+class BatchSyncDialogsRequest(BaseModel):
+    """批量排队同步私信/会话历史消息（最多 200 个）。"""
+
+    dialog_ids: List[uuid.UUID] = Field(min_length=1, max_length=200)
+    limit: int = Field(default=100, ge=1, le=500)
+
+
+class BatchSyncDialogsResponse(BaseModel):
+    ok: bool = True
+    queued: int = 0
+    skipped_bot: int = 0
+    skipped_other: int = 0
+    task_ids: List[uuid.UUID] = Field(default_factory=list)
+    message: str = ""

@@ -47,6 +47,7 @@ import type {
   AssignmentOut,
   AuditListQuery,
   AuditListResponse,
+  BatchSyncDialogsResponse,
   BotCreate,
   BotOut,
   BotUpdate,
@@ -89,6 +90,9 @@ import type {
   OkResponse,
   Paged,
   PersonaRequest,
+  PrivateDialogExportFilter,
+  PrivateDialogExportPreview,
+  PrivateDialogExportRequest,
   ProfileBulkRequest,
   ProxyCreate,
   ProxyOut,
@@ -334,6 +338,8 @@ export const dialogApi = {
     }),
   read: (id: UUID) => api.post<OkResponse>(`/api/dialogs/${id}/read`, {}),
   sync: (id: UUID, limit = 50) => api.post<OkResponse & { task_id?: UUID }>(`/api/dialogs/${id}/sync`, { limit }),
+  batchSync: (dialogIds: UUID[], limit = 100) =>
+    api.post<BatchSyncDialogsResponse>('/api/dialogs/sync/batch', { dialog_ids: dialogIds, limit }),
   drafts: (id: UUID) => api.get<DraftOut[] | Paged<DraftOut>>(`/api/dialogs/${id}/drafts`).then(asList<DraftOut>),
   draft: (id: UUID, instruction: string, options?: RequestOptions) =>
     api.post<DraftOut>(`/api/dialogs/${id}/draft`, { instruction }, { timeoutMs: 60_000, ...options }),
@@ -638,6 +644,10 @@ export const exportApi = {
   tasks: (query?: TaskListQuery) => exportApi.csv('tasks', query),
   audit: (query?: AuditListQuery) => exportApi.csv('audit', query),
   groupProfiles: (query?: GroupProfileListQuery) => exportApi.csv('group-profiles', query),
+  privateDialogsPreview: (payload: PrivateDialogExportFilter, options?: RequestOptions) =>
+    api.post<PrivateDialogExportPreview>('/api/export/private-dialogs/preview', payload, options),
+  privateDialogs: (payload: PrivateDialogExportRequest, options?: RequestOptions): Promise<ExportResult> =>
+    api.download('/api/export/private-dialogs', undefined, { ...options, method: 'POST', body: payload }),
 };
 
 // ---------------------------------------------------------------- 健康检查
